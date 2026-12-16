@@ -1,0 +1,23 @@
+# 编译产物
+build/
+out/
+bin/
+*.exe
+*.o
+*.obj
+
+# Qt 自动生成
+*.pro.user
+*.user
+moc_*.cpp
+qrc_*.cpp
+
+# IDE 配置
+.vscode/
+.idea/
+
+# 模型和数据（如果太大）
+*.onnx
+*.pt
+*.engine
+scenarios/output/
