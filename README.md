@@ -4,10 +4,10 @@
 
 - **采集**：V4L2（Linux 标准视频采集接口）
 - **编码**：FFmpeg / libx264（H.264）
-- **推流**：RTSP/RTP
-- **架构**：多线程流水线（采集 → 编码 → 推流）+ 环形缓冲区
+- **推流**：RTSP/RTP（自实现 RTP 打包 + 最小 RTSP 服务端）
+- **架构**：多线程流水线（采集 → 帧队列 → 编码 → 推流）；帧队列支持**无锁 SPSC（默认）**与**互斥锁 + 条件变量**两种实现，可切换对比
 
-> 当前进度：**第 4 周** —— 采集 + H.264 编码 + RTSP 推流（已完成）。
+> 当前进度：采集/编码/推流、LCSP/1 控制协议（M1–M4）已完成；**无锁 SPSC 已接入流水线并默认启用**，量化结果见下方「量化数据与基准」。
 
 ---
 
@@ -15,16 +15,28 @@
 
 ```
 linux-camera-stream/
-├── CMakeLists.txt              # 构建脚本
+├── CMakeLists.txt
+├── docs/control_protocol.md      # LCSP/1 控制协议设计
+├── bench/bench_queue.cpp         # 队列基准：locked vs spsc 吞吐/时延 + 过载模拟
 ├── src/
-│   ├── camera_capture.h/.cpp   # V4L2 采集（mmap 多缓冲）
-│   ├── ring_buffer.h           # 线程安全环形缓冲区（mutex+条件变量）
-│   ├── capture_pipeline.h/.cpp # 多线程采集流水线
-│   ├── h264_encoder.h/.cpp     # H.264 编码器（YUYV→YUV420P→H.264）
-│   ├── rtsp_pusher.h/.cpp      # RTSP 推流器
-│   └── main.cpp                # 入口
+│   ├── camera_capture.h/.cpp     # V4L2 采集（mmap 多缓冲）
+│   ├── ring_buffer.h             # 加锁环形缓冲区（mutex + 条件变量）
+│   ├── spsc_ring_buffer.h        # 无锁 SPSC 环形队列（atomic + acquire/release）
+│   ├── frame_queue.h             # 帧队列统一接口 + locked/spsc 两种适配器
+│   ├── capture_pipeline.h/.cpp   # 多线程采集流水线（默认 SPSC 队列）
+│   ├── h264_encoder.h/.cpp       # H.264 编码器（YUYV→YUV420P→H.264）
+│   ├── rtsp_pusher.h/.cpp        # FFmpeg libavformat 推流器（外部 RTSP）
+│   ├── rtsp/                     # 自实现 RTP 打包器 + 最小 RTSP 服务端
+│   ├── protocol/                 # LCSP/1 帧编解码 + TLV
+│   ├── service/                  # CameraService + ControlServer
+│   ├── client/camera_client.*    # 控制面客户端库
+│   ├── tools/camera_cli.cpp      # 控制面 CLI
+│   ├── service_main.cpp          # camera_control_server 入口
+│   └── main.cpp                  # capture_stream 入口
+├── tests/                        # 协议/RTP/环形缓冲区/帧队列单测
 └── scripts/
-    └── setup_virtual_camera.sh # 搭建 v4l2loopback 虚拟摄像头
+    ├── setup_virtual_camera.sh   # 搭建 v4l2loopback 虚拟摄像头
+    └── bench_stream.sh           # 端到端基准（fps/丢帧/CPU/RSS/编码耗时）
 ```
 
 ---
@@ -78,9 +90,9 @@ make
 ./capture_stream /dev/video0 640 480 - rtsp://127.0.0.1:8554/live 8 1000
 ```
 
-参数：设备 / 宽 / 高 / 输出文件(-为不写) / RTSP地址(-为不推流) / 缓冲区容量(帧) / 码率(kbps)
+参数：设备 / 宽 / 高 / 输出文件(-为不写) / RTSP地址(-为不推流) / 帧队列容量(帧) / 码率(kbps) / 队列类型(spsc|locked，默认 spsc)
 
-按 **Ctrl+C** 停止，会打印总帧数并冲刷编码器。
+按 **Ctrl+C** 停止，会打印总帧数并冲刷编码器。例如用加锁队列对比：`./capture_stream /dev/video0 640 480 /tmp/out.h264 - 8 1000 locked`。
 
 ### 4. 验证 H.264 文件
 
@@ -141,3 +153,216 @@ ffplay rtsp://127.0.0.1:8554/live
 | 第 2 周 | 多线程流水线 + 环形缓冲区 ✅ |
 | 第 3 周 | FFmpeg 编码 H.264 ✅ |
 | 第 4 周 | RTSP 推流 + 完整联调 ✅ |
+
+---
+
+## 协议深化（进行中）：相机私有控制协议 LCSP/1
+
+设计文档见 [`docs/control_protocol.md`](docs/control_protocol.md)。
+
+- `src/protocol/protocol.h`：帧头/命令/状态码/TLV tag 常量定义
+- `src/protocol/tlv.h/.cpp`：TLV 编解码（u8/u16/u32/u64/i32/string/container）
+- `src/protocol/frame_codec.h/.cpp`：16B Header + payload + CRC32 编解码，支持 TCP 流式半包/粘包拆帧
+- `src/service/camera_service.h/.cpp`：流状态机、协议请求分发、CapturePipeline 启停与状态快照
+- `src/service/control_server.h/.cpp`：LCSP/1 TCP 服务端（连接管理、拆帧、请求/响应）
+- `src/client/camera_client.h/.cpp`：客户端库（后台接收线程、seq 匹配、超时、断线清理）
+- `src/tools/camera_cli.cpp`：控制面 CLI 工具
+- `src/service_main.cpp`：`camera_control_server` 守护进程入口
+- `tests/test_protocol.cpp`：协议层单元测试（CRC、TLV、帧往返、错误帧、流式拆帧）
+
+构建并运行测试（需要 CMake）：
+
+```bash
+cd build
+cmake ..
+make test_protocol
+./test_protocol
+# 或 ctest --output-on-failure
+```
+
+当前进度：**M1 协议编解码**、**M2 最小控制闭环**、**M3 相机参数控制 + 事件广播**、**M4 内置 RTSP/RTP 推流（最小）**。
+
+### M4 新增内容（自实现 RTP 打包 + 最小 RTSP 服务端）
+
+- `src/rtsp/rtp_packetizer.h/.cpp`：H.264 Annex-B 拆 NAL、单 NAL / FU-A 分片、RTP 头（PT=96、90kHz 时间戳、seq、marker、SSRC）；`tests/test_rtp_packetizer.cpp` 单测；
+- `src/rtsp/rtsp_server.h/.cpp`：内置 RTSP 服务端，支持 `OPTIONS / DESCRIBE / SETUP / PLAY / PAUSE / TEARDOWN / GET_PARAMETER`，UDP 单播 RTP；DESCRIBE 返回 SDP（带 SPS/PPS 的 `sprop-parameter-sets`）；从编码码流提取 SPS/PPS；
+- `CapturePipeline` 新增 `setEncodedCallback()`，编码线程输出 H.264 后交给内置 RTSP 服务端；
+- `CameraService` 在 `STREAM_START` 时启动内置 RTSP 服务（默认端口 8554），`STREAM_URL` 返回 `rtsp://<rtsp-host>:<port>/live`；外部 `--rtsp` 仍保留并优先于内置服务；
+- `service_main` 新增 `--rtsp-port <port>`（默认 8554，0 关闭内置服务）、`--rtsp-host <host>`（默认 127.0.0.1）。
+
+> M4 当前限制：RTSP 仅实现 UDP 单播（TCP interleaved 返回 461）；无认证；RTSP 服务端每次 `STREAM_START` 时启动、`STREAM_STOP` 时停止。
+
+### M4 验证步骤
+
+```bash
+cd /mnt/hgfs/linux-camera-stream/build
+cmake .. && make -j4 camera_control_server camera_cli test_protocol test_rtp_packetizer
+./test_protocol
+./test_rtp_packetizer
+```
+
+1. 终端 A 保持虚拟摄像头喂流；
+2. 终端 B 启动控制服务（默认内置 RTSP 8554；若端口被占用加 `--rtsp-port 8555`）：
+
+```bash
+./camera_control_server --port 9000 --dev /dev/video0 \
+    --width 640 --height 480 --fps 25 --kbps 1000 --out /tmp/lcsp.h264
+```
+
+3. 终端 C `start` 并拿 `STREAM_URL`：
+
+```bash
+./camera_cli 127.0.0.1 9000 start
+# 预期 stream started: state=STREAMING url=rtsp://127.0.0.1:8554/live
+```
+
+4. 终端 D 拉流：
+
+```bash
+ffplay rtsp://127.0.0.1:8554/live
+# 或 VLC 打开同一地址；可同时开客户端，Ctrl+C 结束
+```
+
+5. 终端 C `stop` 后服务端关闭内置 RTSP；可再次 `start` 重启。
+
+### 无锁 SPSC 队列已接入流水线（默认启用）
+
+- `src/spsc_ring_buffer.h`：单生产者单消费者无锁队列，容量为 2 的幂，单调 `head/tail` + `atomic` acquire/release，head/tail 缓存行隔离；
+- `src/frame_queue.h`：统一 `IFrameQueue` 接口与两个适配器：
+  - `LockedFrameQueue`：封装 `RingBuffer`（mutex + 条件变量），满则阻塞、零丢帧；
+  - `SpscFrameQueue`（默认）：封装 `SpscRingBuffer`，**满时立即返回 `Full`**，流水线丢弃刚采到的这一帧并计入 `dropped`，**采集线程不会被编码慢拖住**；空队列等待采用 `yield + 25~400us 退避睡眠`，避免 25fps 下空转 CPU；容量自动向上取整为 2 的幂；
+- `CapturePipeline` 默认使用 `QueueMode::Spsc`；`camera_control_server --queue locked` 或 `capture_stream ... locked` 可切回加锁版做对比；
+- 运行时日志：启动时打印队列类型/容量/满队列策略；每秒打印 `采集 / 已编码 / 帧率 / 丢帧 / 编码耗时(ms/帧)`；
+- 统计口径：`actual_fps` 按**已编码帧数**计算（`processedFrames`）；`droppedFrames()` = 抓帧/编码失败 + 队列满丢弃的新帧（`queueDroppedFrames()`）；
+- 压测钩子：`LCSP_ENCODE_DELAY_MS=50` 时处理线程每帧额外等待 50ms，用于模拟慢编码（默认不设置，不影响正常运行）。
+- `tests/test_frame_queue.cpp`：覆盖容量取整、SPSC 满时返回 `Full`、关闭后排空、locked `close()` 唤醒阻塞 `pop`、10 万帧多线程校验，本地结果 **30/30 checks passed**。
+
+---
+
+### M3 新增内容
+
+- `CameraCapture` 新增 V4L2 控制接口：`openForControl()`、`queryControl()`、`getControl()`、`setControl()`（`VIDIOC_QUERYCTRL` / `VIDIOC_G_CTRL` / `VIDIOC_S_CTRL`）；
+- 参数映射：`ParamId::Exposure` → `V4L2_CID_EXPOSURE_ABSOLUTE`（回退 `V4L2_CID_EXPOSURE`）；`Gain` → `V4L2_CID_GAIN`；`Brightness` → `V4L2_CID_BRIGHTNESS`；
+- `GET_PARAM_CAPABILITIES` 返回设备实际支持的控制项范围（`PARAM_DESC`）；
+- `GET_PARAM` / `SET_PARAM` 在 **STREAMING** 状态下读写真实 V4L2 控制项；
+- 事件广播：`EVENT_STREAM_STATE`（start/stop/error）、`EVENT_PARAM_CHANGED`、`EVENT_STREAM_STATS`（约 1 秒一次，由 ControlServer 定时构造）；
+- 客户端 CLI 新增 `watch [seconds]` 监听事件。
+
+> M3 说明：`GET_PARAM` / `SET_PARAM` 需要先 `start`（STREAMING）才能访问相机控制项，IDLE 下返回 `INVALID_STATE`；`GET_PARAM_CAPABILITIES` 在没有流时通过临时打开设备查询，若设备不可访问则返回空列表。若 `v4l2loopback` 未暴露控制项，`caps` 会为空，可用 `v4l2-ctl -d /dev/video0 --list-ctrls` 确认设备是否有控制项。
+
+### M2 运行示例
+
+```bash
+# 1. 启动控制服务（先用现有外部 RTSP 推流或本地写文件）
+#    没有启动摄像头时，服务照样能响应 ping/info/status；start 会返回 IO_ERROR
+./camera_control_server --port 9000 \
+    --dev /dev/video0 --width 640 --height 480 --fps 25 --kbps 1000 \
+    --out /tmp/lcsp.h264
+
+# 2. 另开终端执行客户端命令
+./camera_cli 127.0.0.1 9000 ping
+./camera_cli 127.0.0.1 9000 info
+./camera_cli 127.0.0.1 9000 caps
+./camera_cli 127.0.0.1 9000 status
+./camera_cli 127.0.0.1 9000 config 640 480 25 1000000
+./camera_cli 127.0.0.1 9000 start
+./camera_cli 127.0.0.1 9000 status
+./camera_cli 127.0.0.1 9000 stop
+```
+
+> 若要在 `start` 后真正产出流，需要先按上文准备好虚拟摄像头/真实摄像头；`--out` 会写 H.264 文件，`--rtsp` 会推给外部 RTSP 服务器。  
+> 内置 RTSP 服务端已在 M4 实现；`GET_PARAM/SET_PARAM` 需在 STREAMING 状态下使用。
+
+### M3 事件与参数验证
+
+```bash
+# 终端 A：先开始监听事件
+./camera_cli 127.0.0.1 9000 watch 15
+
+# 终端 B：启动/查询/停止，终端 A 会打印 EVENT_STREAM_STATE / EVENT_STREAM_STATS
+./camera_cli 127.0.0.1 9000 start
+sleep 3
+./camera_cli 127.0.0.1 9000 caps
+./camera_cli 127.0.0.1 9000 get 1
+./camera_cli 127.0.0.1 9000 set 1 300
+./camera_cli 127.0.0.1 9000 stop
+```
+
+---
+
+## 量化数据与基准
+
+### 1. 队列基准（bench_queue，本机实测）
+
+构建与运行：
+
+```bash
+cd build
+cmake ..
+make -j4 bench_queue test_frame_queue
+./bench_queue                  # 吞吐 + 时延 + 过载模拟
+./bench_queue --no-sim         # 只跑吞吐/时延
+```
+
+本机环境：**Windows 11 / Intel i9-12900H / MinGW g++ 16.1.0 / `-O2 -pthread` / 2 线程**（Ubuntu 上重跑趋势一致，绝对数值会不同）。
+
+**吞吐**（`uint64_t` token，capacity=1024，2,000,000 条，3 轮取中位数）：
+
+| 队列 | 吞吐 | 单次 handoff | 相对加速 |
+|---|---:|---:|---:|
+| locked（mutex + condvar） | 7.70 Mops/s | 129.83 ns/item | 1.0x |
+| spsc（atomic + acquire/release） | 55.33 Mops/s | 18.07 ns/item | **7.18x** |
+
+**单条消息时延**（push → pop，capacity=64，n=200,000，3 轮取中位数）：
+
+| 队列 | avg | p50 | p99 | max |
+|---|---:|---:|---:|---:|
+| locked | 11.29 us | 9.30 us | 71.10 us | 245.50 us |
+| spsc | **1.22 us** | **0.60 us** | **6.10 us** | 237.30 us |
+
+> SPSC 的 max 与 locked 同量级（约 240us），来自操作系统调度/线程抢占的尾延迟，不是队列本身的开销；微基准中 SPSC 空/满时采用 spin+yield 忙等以测数据结构极限，流水线里则用 `SpscFrameQueue` 的退避睡眠避免空闲空转。
+
+**流水线过载模拟**（真实 `IFrameQueue` 适配器，25fps / 40ms 节拍，614,400B/帧，容量 8，3 秒/轮，消费者用 CPU 忙等模拟编码耗时）：
+
+| 场景 | 队列 | 采集帧 | 采集 fps | 消费帧 | 输出 fps | 队列丢帧 | 背压行为 |
+|---|---|---:|---:|---:|---:|---:|---|
+| 正常（5ms/帧） | locked | 76 | 25.33 | 76 | 25.33 | 0 | 满则阻塞采集 |
+| 正常（5ms/帧） | spsc | 76 | 25.23 | 76 | 25.24 | 0 | 不阻塞采集（满则丢新帧） |
+| 过载（50ms/帧） | locked | 69 | 22.98 | 69 | 20.28 | 0 | 采集被背压拖慢到输出速度 |
+| 过载（50ms/帧） | spsc | 77 | **25.27** | 69 | 20.26 | **8** | 采集保持 25fps，超出部分丢新帧 |
+
+> 过载场景下 locked 队列靠**阻塞采集**换来 0 丢帧（3 秒内采集帧率从 25fps 降到约 23fps，稳定后约等于输出速度 20fps）；spsc 则**保持采集节拍**（25fps 不掉），把编码来不及消费的帧丢掉并计数（3 秒累计 8 帧，稳定后约 5 帧/秒）。这就是「可靠性（不丢帧）」和「实时性（采集不被拖慢）」的取舍；正常负载下两者均为 25fps、0 丢帧。
+
+### 2. 端到端实测（Ubuntu + 虚拟摄像头，含真实编码 CPU）
+
+`scripts/bench_stream.sh` 依次用 `--queue locked` 和 `--queue spsc` 启动 `camera_control_server`，采样 `camera_cli status` 的 `actual_fps / frames / dropped`，并从 `/proc/<pid>` 统计进程 CPU%、RSS，同时汇总服务端日志里的「编码耗时 ms/帧」：
+
+```bash
+# 终端 A 保持喂流（见上文 v4l2loopback）
+cd /mnt/hgfs/linux-camera-stream
+bash scripts/bench_stream.sh 15 0 8    # 正常负载：15 秒采样，不模拟慢编码
+bash scripts/bench_stream.sh 15 50 8   # 高负载：模拟编码 50ms/帧（超过 25fps 的 40ms 预算）
+```
+
+**Ubuntu 实测结果**（VMware 虚拟机 + `v4l2loopback` 640×480@25fps 测试源；每轮 15 秒采样 + 2 秒预热，累计帧从 `start` 起算）：
+
+正常负载（`bench_stream.sh 15 0 8`）：
+
+| 队列 | 平均 fps | fps 范围 | 累计帧 | 丢帧 | CPU 均值% | CPU 峰值% | RSS(MB) | 编码 ms/帧 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| locked | 24.99 | 24.91~25.05 | 439 | 0 | 3.6 | 4.9 | 38.6 | 1.03 |
+| spsc | 24.99 | 24.95~25.02 | 437 | 0 | 5.0 | 7.0 | 38.8 | 0.96 |
+
+高负载（`bench_stream.sh 15 50 8`，`LCSP_ENCODE_DELAY_MS=50` 模拟编码 50ms/帧，超过 25fps 的 40ms 帧预算）：
+
+| 队列 | 平均 fps | fps 范围 | 累计帧 | 丢帧 | CPU 均值% | CPU 峰值% | RSS(MB) | 编码 ms/帧 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| locked | 19.50 | 19.42~19.56 | 349 | 0 | 3.0 | 4.0 | 44.0 | 1.03 |
+| spsc | 19.42 | 18.85~19.55 | 442 | 91 | 4.0 | 8.6 | 44.1 | 1.24 |
+
+结论：
+
+- **正常负载**：两种队列都稳定 25fps（波动 < 0.15fps）、0 丢帧；真实 libx264 编码约 **1.0 ms/帧**，进程 CPU 均值 3.6%~5.0%、峰值 7.0%，RSS 约 38.7MB，说明当前档位编码远未成为 CPU 瓶颈，SPSC 的「满则丢新帧」在正常情况下不触发；
+- **高负载**：编码被拖到 50ms/帧后，输出能力降到约 19.5fps。`locked` 通过**阻塞采集**把累计采集压到 349 帧、换 0 丢帧；`spsc` 采集端仍保持约 25fps（累计 442 帧），把编码来不及消费的 **91 帧**丢弃并计数，输出仍约 19.4fps——与前面的过载模拟结论一致；
+- **CPU/内存**：高负载下 CPU 均值反而更低（3.0%~4.0%，因为 50ms 是 sleep 模拟、不占 CPU），峰值 8.6%；RSS 稳定在 44MB 左右，15 秒内无明显增长；
+- spsc 的 CPU 略高于 locked，来自空队列的退避轮询等待，但峰值仍低于 10%；`编码 ms/帧` 统计的是 `H264Encoder::encode()` 本身，不含模拟延迟。

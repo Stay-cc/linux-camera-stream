@@ -43,7 +43,7 @@ bool H264Encoder::init(int width, int height, int fps, int bitrate) {
     m_codecCtx->framerate = {fps, 1};
     m_codecCtx->bit_rate = bitrate;        // 目标码率
     m_codecCtx->gop_size = fps;            // GOP 大小 = 1 秒（每秒一个 I 帧）
-    m_codecCtx->max_b_frames = 1;          // 允许 B 帧
+    m_codecCtx->max_b_frames = 0;          // 实时推流关闭 B 帧：避免编码重排延迟，便于逐帧 RTP 时间戳
     m_codecCtx->pix_fmt = AV_PIX_FMT_YUV420P; // 编码器输入格式：YUV420P
 
     // 延迟/实时编码优化（可选）

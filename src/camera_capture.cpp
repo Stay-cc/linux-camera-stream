@@ -187,7 +187,9 @@ bool CameraCapture::grabFrame(std::vector<uint8_t>& out) {
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(m_fd, &fds);
-    timeval tv{2, 0}; // 超时 2 秒
+    // 用较短超时（100ms）等待帧就绪：既能及时返回，也让停止/重启时采集线程
+    // 能在较短时间内退出循环，而不会被长超时卡住。
+    timeval tv{0, 100000};
     int r = select(m_fd + 1, &fds, nullptr, nullptr, &tv);
     if (r <= 0) {
         return false; // 超时或出错
@@ -211,6 +213,116 @@ bool CameraCapture::grabFrame(std::vector<uint8_t>& out) {
         std::cerr << "[CameraCapture] VIDIOC_QBUF 失败" << std::endl;
         return false;
     }
+    return true;
+}
+
+bool CameraCapture::openForControl(const std::string& dev, int* error) {
+    close();
+
+    m_fd = ::open(dev.c_str(), O_RDWR | O_NONBLOCK, 0);
+    if (m_fd < 0) {
+        if (error) *error = errno;
+        return false;
+    }
+
+    v4l2_capability cap;
+    memset(&cap, 0, sizeof(cap));
+    if (xioctl(m_fd, VIDIOC_QUERYCAP, &cap) == -1) {
+        if (error) *error = errno;
+        close();
+        return false;
+    }
+
+    uint32_t caps = cap.capabilities;
+    if (caps & V4L2_CAP_DEVICE_CAPS) {
+        caps = cap.device_caps;
+    }
+    if (!(caps & V4L2_CAP_VIDEO_CAPTURE)) {
+        if (error) *error = ENOTSUP;
+        close();
+        return false;
+    }
+    if (error) *error = 0;
+    return true;
+}
+
+bool CameraCapture::queryControl(uint32_t cid, ControlInfo& out, int* error) {
+    if (m_fd < 0) {
+        if (error) *error = ENODEV;
+        return false;
+    }
+
+    v4l2_queryctrl q;
+    memset(&q, 0, sizeof(q));
+    q.id = cid;
+    if (xioctl(m_fd, VIDIOC_QUERYCTRL, &q) == -1) {
+        if (error) *error = errno;
+        return false;
+    }
+    if (q.flags & V4L2_CTRL_FLAG_DISABLED) {
+        if (error) *error = ENOTSUP;
+        return false;
+    }
+
+    out.id = cid;
+    out.name = reinterpret_cast<const char*>(q.name);
+    out.minimum = q.minimum;
+    out.maximum = q.maximum;
+    out.step = (q.step > 0) ? q.step : 1;
+    out.defaultValue = q.default_value;
+    out.readOnly = (q.flags & V4L2_CTRL_FLAG_READ_ONLY) != 0;
+    out.current = q.default_value;
+
+    v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = cid;
+    if (xioctl(m_fd, VIDIOC_G_CTRL, &ctrl) == 0) {
+        out.current = ctrl.value;
+    }
+    if (error) *error = 0;
+    return true;
+}
+
+bool CameraCapture::getControl(uint32_t cid, int32_t& value, int* error) {
+    if (m_fd < 0) {
+        if (error) *error = ENODEV;
+        return false;
+    }
+    v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = cid;
+    if (xioctl(m_fd, VIDIOC_G_CTRL, &ctrl) == -1) {
+        if (error) *error = errno;
+        return false;
+    }
+    value = ctrl.value;
+    if (error) *error = 0;
+    return true;
+}
+
+bool CameraCapture::setControl(uint32_t cid, int32_t value, int32_t& effective, int* error) {
+    if (m_fd < 0) {
+        if (error) *error = ENODEV;
+        return false;
+    }
+    v4l2_control ctrl;
+    memset(&ctrl, 0, sizeof(ctrl));
+    ctrl.id = cid;
+    ctrl.value = value;
+    if (xioctl(m_fd, VIDIOC_S_CTRL, &ctrl) == -1) {
+        if (error) *error = errno;
+        return false;
+    }
+    // 回读实际生效值（驱动可能做范围钳制/步进取整）
+    int32_t actual = ctrl.value;
+    v4l2_control readBack;
+    memset(&readBack, 0, sizeof(readBack));
+    readBack.id = cid;
+    if (xioctl(m_fd, VIDIOC_G_CTRL, &readBack) == 0) {
+        actual = readBack.value;
+    }
+    effective = actual;
+    if (error) *error = 0;
     return true;
 }
 

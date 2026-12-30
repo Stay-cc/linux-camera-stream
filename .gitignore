@@ -21,3 +21,5 @@ qrc_*.cpp
 *.pt
 *.engine
 scenarios/output/
+# 个人面试笔记（不随仓库公开）
+面试*.md
