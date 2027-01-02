@@ -17,6 +17,7 @@
 linux-camera-stream/
 ├── CMakeLists.txt
 ├── docs/control_protocol.md      # LCSP/1 控制协议设计
+├── deploy/lcspd.service.in       # systemd 服务模板（开机自启动）
 ├── bench/bench_queue.cpp         # 队列基准：locked vs spsc 吞吐/时延 + 过载模拟
 ├── src/
 │   ├── camera_capture.h/.cpp     # V4L2 采集（mmap 多缓冲）
@@ -36,7 +37,8 @@ linux-camera-stream/
 ├── tests/                        # 协议/RTP/环形缓冲区/帧队列单测
 └── scripts/
     ├── setup_virtual_camera.sh   # 搭建 v4l2loopback 虚拟摄像头
-    └── bench_stream.sh           # 端到端基准（fps/丢帧/CPU/RSS/编码耗时）
+    ├── bench_stream.sh           # 端到端基准（fps/丢帧/CPU/RSS/编码耗时）
+    └── install_systemd.sh        # 安装并启用 lcspd.service
 ```
 
 ---
@@ -366,3 +368,67 @@ bash scripts/bench_stream.sh 15 50 8   # 高负载：模拟编码 50ms/帧（超
 - **高负载**：编码被拖到 50ms/帧后，输出能力降到约 19.5fps。`locked` 通过**阻塞采集**把累计采集压到 349 帧、换 0 丢帧；`spsc` 采集端仍保持约 25fps（累计 442 帧），把编码来不及消费的 **91 帧**丢弃并计数，输出仍约 19.4fps——与前面的过载模拟结论一致；
 - **CPU/内存**：高负载下 CPU 均值反而更低（3.0%~4.0%，因为 50ms 是 sleep 模拟、不占 CPU），峰值 8.6%；RSS 稳定在 44MB 左右，15 秒内无明显增长；
 - spsc 的 CPU 略高于 locked，来自空队列的退避轮询等待，但峰值仍低于 10%；`编码 ms/帧` 统计的是 `H264Encoder::encode()` 本身，不含模拟延迟。
+
+---
+
+## 设备断连重连与 systemd 服务
+
+### 1. 相机断连自动重连（CapturePipeline）
+
+- **判定**：`grabFrame` 连续失败达到阈值判定断连（默认 10 次；select 超时 100ms/次，约 1s；ioctl 直接报错则更快触发）；
+- **重连**：采集线程在 `m_cameraMutex` 保护下 `close()` 再 `open()`，打开失败按 500ms → 1s → 2s → 4s → 5s 指数退避重试；等待过程按 100ms 分片睡眠，`stop()` 可及时打断；
+- **恢复**：`open()` 成功只算“已重新打开”，必须真正重新抓到帧才清除 `m_reconnecting`、增加 `reconnectCount`，并调用 `H264Encoder::requestKeyFrame()` 强制下一帧为 I 帧（让拉流端立刻恢复解码）；
+- **并发保护**：`queryControl()` / `getControl()` / `setControl()` 与重连路径共用 `m_cameraMutex`，避免关闭设备时控制线程访问失效 fd；
+- **日志**：
+  ```text
+  [Pipeline] 相机已重新打开（第 1 次尝试），等待恢复出帧...
+  [Pipeline] 相机重连成功，已恢复出帧（累计 1 次）
+  ```
+  每秒状态行末尾新增 `重连=N`；断连等待期间不重复累加失败帧；
+- **可调环境变量**（测试用）：`LCSP_RECONNECT_FAILS=10`、`LCSP_RECONNECT_BACKOFF_MS=500`、`LCSP_RECONNECT_BACKOFF_MAX_MS=5000`。
+
+**用 v4l2loopback 验证重连**：
+
+1. 保持喂流，启动 `camera_control_server`，`camera_cli start`，可用 `ffplay rtsp://127.0.0.1:8554/live` 拉流；
+2. 在喂流终端按 Ctrl+C 停掉测试流：约 1s 后服务端日志出现 `相机已重新打开（第 1 次尝试），等待恢复出帧...`，之后每秒重复打开一次（设备节点还在，但无帧）；
+3. 重新执行喂流命令：1s 内出现 `相机重连成功，已恢复出帧（累计 1 次）`，ffplay 画面恢复（下一帧被强制为 I 帧）；
+4. 若设备节点直接消失（`open()` 失败），日志会显示 `相机重连失败（第 N 次），Xms 后重试...`，按指数退避持续尝试。
+
+> 说明：没有真实硬件拔插时，v4l2loopback 设备节点不会消失，所以主要验证“无帧 → 判定断连 → 重开 → 来帧恢复”这条路径；`open()` 失败分支可拔掉真实 USB 摄像头验证。
+
+### 2. systemd 服务（开机自启动）
+
+仓库提供 `deploy/lcspd.service.in` 模板与 `scripts/install_systemd.sh` 安装脚本，`camera_control_server` 新增 `--auto-start`：进程启动后自动发一次 `STREAM_START`，无需客户端手动开始推流。
+
+```bash
+cd /mnt/hgfs/linux-camera-stream/build
+cmake .. && make -j4 camera_control_server camera_cli
+cd ..
+sudo bash scripts/install_systemd.sh
+```
+
+脚本会按当前项目路径、端口（默认 9000）、设备（默认 `/dev/video0`）填充模板，写入 `/etc/systemd/system/lcspd.service`，执行 `daemon-reload` → `enable` → `restart`，并打印服务状态与最近日志。
+
+服务配置要点：
+
+- `Type=simple`，`Restart=on-failure`、`RestartSec=2`，`StartLimitIntervalSec=60` / `StartLimitBurst=5`（避免摄像头不在时无限重启）；
+- `ExecStart=.../camera_control_server ... --queue spsc --auto-start`；若启动时摄像头未就绪，auto-start 会打印失败日志但进程保持运行，设备出现后执行 `camera_cli stop` 再 `camera_cli start` 即可；
+- `SupplementaryGroups=video` 允许访问 `/dev/video*`；
+- 日志走 journald（`StandardOutput=journal`），**轮转由 journald 自动管理**；
+- `SIGTERM` 由服务端信号处理捕获，`systemctl stop/restart` 会走优雅退出流程。
+
+常用管理命令：
+
+```bash
+systemctl status lcspd
+systemctl restart lcspd
+systemctl stop lcspd
+journalctl -u lcspd -f
+sudo systemctl disable --now lcspd   # 取消开机自启动并停止
+```
+
+注意事项：
+
+- 项目位于 VMware 共享目录 `/mnt/hgfs/...` 时，开机阶段共享目录可能尚未挂载。要完整验证开机自启，建议先复制到虚拟机本地目录（如 `~/linux-camera-stream` 或 `/opt/linux-camera-stream`）重新编译后再运行安装脚本（脚本会给出提示）；
+- 开机时若 `/dev/video0` 不存在，服务进程本身仍会启动（`ping` 可通），只是 auto-start 失败；真实 UVC 摄像头一般由 udev 自动创建节点；
+- 安装前先停掉手动启动的 `camera_control_server`，避免 9000/8554 端口冲突。

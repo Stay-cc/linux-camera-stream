@@ -7,6 +7,7 @@
 #include <memory>
 #include <fstream>
 #include <functional>
+#include <mutex>
 
 #include "camera_capture.h"
 #include "frame_queue.h"
@@ -61,6 +62,10 @@ public:
     uint64_t queueDroppedFrames() const { return m_queueDrops.load(); }
     // 最近一个统计周期内单帧编码平均耗时（毫秒）
     double encodeAvgMs() const { return m_encodeAvgMs.load(); }
+    // 设备断连重连统计：成功恢复出帧次数 / 重开尝试次数 / 是否正在重连
+    uint64_t reconnectCount() const { return m_reconnectCount.load(); }
+    uint64_t reconnectAttempts() const { return m_reconnectAttempts.load(); }
+    bool isReconnecting() const { return m_reconnecting.load(); }
     // 实时帧率（处理线程按已编码帧数统计）
     double fps() const { return m_fps.load(); }
     // 实时帧率 × 100（协议 ACTUAL_FPS_X100，避免浮点）
@@ -86,6 +91,8 @@ public:
 private:
     void captureLoop();   // 采集线程主循环
     void processLoop();   // 处理线程主循环
+    // 关闭设备并按退避间隔重试打开，成功返回 true；m_running 变 false 时返回 false
+    bool reconnectCamera();
 
     CameraCapture m_camera;                 // V4L2 采集
     std::unique_ptr<IFrameQueue> m_queue;   // 帧队列（locked 或 spsc）
@@ -102,6 +109,9 @@ private:
     std::atomic<uint64_t> m_processedFrames{0}; // 累计已编码帧数
     std::atomic<uint64_t> m_droppedFrames{0}; // 抓帧/编码失败帧数
     std::atomic<uint64_t> m_queueDrops{0};    // 队列满丢弃的新帧数
+    std::atomic<uint64_t> m_reconnectCount{0};    // 重连后成功恢复出帧的次数
+    std::atomic<uint64_t> m_reconnectAttempts{0}; // 重开设备的尝试次数
+    std::atomic<bool> m_reconnecting{false};      // 是否处于重连/等待恢复出帧状态
 
     // 帧率/编码耗时统计（处理线程写、服务线程读，使用原子量避免数据竞争）
     std::atomic<double> m_fps{0.0};
@@ -118,6 +128,12 @@ private:
     int m_bitrate = 0;
     // 仅用于压测的测试钩子（环境变量 LCSP_ENCODE_DELAY_MS）：模拟慢编码，默认 0
     int m_simulatedEncodeDelayMs = 0;
+    // 重连参数（可用环境变量覆盖，便于在 v4l2loopback 环境测试）
+    int m_reconnectFailThreshold = 10;   // 连续抓帧失败多少次判定断连（默认约 1s）
+    int m_reconnectBackoffMs = 500;      // 首次重试间隔
+    int m_reconnectBackoffMaxMs = 5000;  // 最大重试间隔
+    // 保护相机 open/close 与参数控制 ioctl，避免重连关闭设备时控制线程访问失效 fd
+    std::mutex m_cameraMutex;
     bool m_started = false;
 };
 

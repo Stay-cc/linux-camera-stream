@@ -6,6 +6,25 @@
 #include <vector>
 #include <cstdint>
 
+namespace {
+
+int envInt(const char* name, int fallback, int minValue, int maxValue) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') {
+        return fallback;
+    }
+    char* end = nullptr;
+    long value = std::strtol(text, &end, 10);
+    if (end == text) {
+        return fallback;
+    }
+    if (value < minValue) value = minValue;
+    if (value > maxValue) value = maxValue;
+    return static_cast<int>(value);
+}
+
+} // namespace
+
 CapturePipeline::CapturePipeline(const std::string& dev, int width, int height,
                                  size_t bufferCapacity, const std::string& outFile,
                                  const std::string& rtspUrl, int fps, int bitrate,
@@ -16,13 +35,12 @@ CapturePipeline::CapturePipeline(const std::string& dev, int width, int height,
       m_width(width), m_height(height),
       m_fpsParam(fps), m_bitrate(bitrate) {
     // 压测钩子：模拟慢编码（毫秒/帧），正常运行时该环境变量不设置
-    const char* delay = std::getenv("LCSP_ENCODE_DELAY_MS");
-    if (delay != nullptr) {
-        int value = std::atoi(delay);
-        if (value > 0) {
-            m_simulatedEncodeDelayMs = value;
-        }
-    }
+    m_simulatedEncodeDelayMs = envInt("LCSP_ENCODE_DELAY_MS", 0, 0, 5000);
+    // 断连判定与重连退避参数（默认：连续 10 次抓帧失败≈1s 判定断连，500ms 起指数退避，上限 5s）
+    m_reconnectFailThreshold = envInt("LCSP_RECONNECT_FAILS", 10, 1, 1000);
+    m_reconnectBackoffMs = envInt("LCSP_RECONNECT_BACKOFF_MS", 500, 20, 60000);
+    m_reconnectBackoffMaxMs = envInt("LCSP_RECONNECT_BACKOFF_MAX_MS", 5000,
+                                     m_reconnectBackoffMs, 600000);
 }
 
 CapturePipeline::~CapturePipeline() {
@@ -31,14 +49,17 @@ CapturePipeline::~CapturePipeline() {
 }
 
 bool CapturePipeline::queryControl(uint32_t cid, ControlInfo& info, int* error) {
+    std::lock_guard<std::mutex> lock(m_cameraMutex);
     return m_camera.queryControl(cid, info, error);
 }
 
 bool CapturePipeline::getControl(uint32_t cid, int32_t& value, int* error) {
+    std::lock_guard<std::mutex> lock(m_cameraMutex);
     return m_camera.getControl(cid, value, error);
 }
 
 bool CapturePipeline::setControl(uint32_t cid, int32_t value, int32_t& effective, int* error) {
+    std::lock_guard<std::mutex> lock(m_cameraMutex);
     return m_camera.setControl(cid, value, effective, error);
 }
 
@@ -107,18 +128,81 @@ void CapturePipeline::join() {
     if (m_outStream.is_open()) m_outStream.close();
     m_pusher.close();
     m_encoder.close();
-    m_camera.close();
+    {
+        std::lock_guard<std::mutex> lock(m_cameraMutex);
+        m_camera.close();
+    }
     if (m_queue) {
         m_queue->close();
     }
     m_started = false;
 }
 
-// 采集线程：持续抓帧，塞进帧队列
+// 设备断连后的重连：关闭旧句柄并重试 open（指数退避，可被 stop() 打断）。
+// 返回 true 只表示“重新打开成功”，还要等 captureLoop 真正抓到一帧才算恢复。
+bool CapturePipeline::reconnectCamera() {
+    m_reconnecting.store(true);
+    int attempt = 0;
+    int delayMs = m_reconnectBackoffMs;
+
+    while (m_running) {
+        ++attempt;
+        m_reconnectAttempts.fetch_add(1);
+
+        bool opened = false;
+        {
+            std::lock_guard<std::mutex> lock(m_cameraMutex);
+            m_camera.close();
+            opened = m_camera.open(m_dev, m_width, m_height);
+        }
+
+        if (opened) {
+            std::cout << "[Pipeline] 相机已重新打开（第 " << attempt
+                      << " 次尝试），等待恢复出帧..." << std::endl;
+            return true;
+        }
+
+        if (!m_running) {
+            break;
+        }
+
+        std::cout << "[Pipeline] 相机重连失败（第 " << attempt
+                  << " 次），" << delayMs << "ms 后重试..." << std::endl;
+
+        // 分片睡眠，保证 stop() 能及时让采集线程退出
+        int remaining = delayMs;
+        while (remaining > 0 && m_running) {
+            int slice = remaining > 100 ? 100 : remaining;
+            std::this_thread::sleep_for(std::chrono::milliseconds(slice));
+            remaining -= slice;
+        }
+
+        if (delayMs < m_reconnectBackoffMaxMs / 2) {
+            delayMs *= 2;
+        } else {
+            delayMs = m_reconnectBackoffMaxMs;
+        }
+    }
+    return false;
+}
+
+// 采集线程：持续抓帧，塞进帧队列；连续失败时判定断连并自动重连
 void CapturePipeline::captureLoop() {
+    int consecutiveFailures = 0;
+
     while (m_running) {
         std::vector<uint8_t> frame;
         if (m_camera.grabFrame(frame)) {
+            consecutiveFailures = 0;
+
+            if (m_reconnecting.exchange(false)) {
+                // 重连后第一帧：计数并请求 IDR，让拉流端能立刻重新解码
+                m_reconnectCount.fetch_add(1);
+                m_encoder.requestKeyFrame();
+                std::cout << "[Pipeline] 相机重连成功，已恢复出帧（累计 "
+                          << m_reconnectCount.load() << " 次）" << std::endl;
+            }
+
             m_totalFrames.fetch_add(1);
             PushResult result = m_queue->push(std::move(frame));
             if (result == PushResult::Closed) {
@@ -133,9 +217,22 @@ void CapturePipeline::captureLoop() {
             if (!m_running) {
                 break;
             }
-            m_droppedFrames.fetch_add(1);
-            // 抓帧失败（超时/出错），短暂让出 CPU，避免空转
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ++consecutiveFailures;
+            if (!m_reconnecting.load()) {
+                // 断连期间不重复累计失败帧，避免重连等待把丢帧数刷爆
+                m_droppedFrames.fetch_add(1);
+            }
+
+            if (consecutiveFailures >= m_reconnectFailThreshold) {
+                consecutiveFailures = 0;
+                if (!reconnectCamera()) {
+                    break; // 停止流程打断了重连
+                }
+                // 重新打开成功：保持 m_reconnecting=true，直到真正抓到帧
+            } else {
+                // 抓帧失败（超时/出错），短暂让出 CPU，避免空转
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
     }
 }
@@ -220,7 +317,8 @@ void CapturePipeline::processLoop() {
                       << " 已编码=" << nowProcessed
                       << " 帧率=" << currentFps << " fps"
                       << " 丢帧=" << droppedFrames()
-                      << " 编码耗时=" << avgEncodeMs << " ms/帧" << std::endl;
+                      << " 编码耗时=" << avgEncodeMs << " ms/帧"
+                      << " 重连=" << m_reconnectCount.load() << std::endl;
             lastProcessed = nowProcessed;
             lastTime = nowTime;
         }

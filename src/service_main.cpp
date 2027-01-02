@@ -31,6 +31,7 @@ void printUsage(const char* program) {
               << "  --rtsp-port <port>   内置 RTSP 服务端口（默认 8554；0 表示关闭）\n"
               << "  --rtsp-host <host>   返回给客户端的 RTSP 主机名/IP（默认 127.0.0.1）\n"
               << "  --out <file.h264>    默认本地输出文件（可选）\n"
+              << "  --auto-start         启动后自动开始推流（等价于自动调用 STREAM_START）\n"
               << "  --model <name>       设备型号\n"
               << "  --firmware <ver>     固件版本\n"
               << "  --serial <sn>        序列号\n"
@@ -44,6 +45,7 @@ int main(int argc, char** argv) {
     lcsp::DeviceInfo device;
     uint16_t port = lcsp::kDefaultControlPort;
     int bitrateKbps = config.bitrate / 1000;
+    bool autoStart = false;
 
     try {
         for (int i = 1; i < argc; ++i) {
@@ -51,6 +53,11 @@ int main(int argc, char** argv) {
             if (arg == "--help" || arg == "-h") {
                 printUsage(argv[0]);
                 return 0;
+            }
+            // 无值开关放在“缺少参数值”检查之前
+            if (arg == "--auto-start") {
+                autoStart = true;
+                continue;
             }
             if (i + 1 >= argc) {
                 std::cerr << "缺少参数值: " << arg << std::endl;
@@ -155,6 +162,27 @@ int main(int argc, char** argv) {
         std::cout << "[lcspd] default out file: " << config.outFile << std::endl;
     }
     std::cout << "[lcspd] running, press Ctrl+C to stop" << std::endl;
+
+    // 无人值守启动（systemd）：不依赖客户端，直接发一次 STREAM_START
+    if (autoStart) {
+        lcsp::Frame req;
+        req.header.version = lcsp::kProtocolVersion;
+        req.header.type = lcsp::MessageType::Request;
+        req.header.code = lcsp::MessageCode::StreamStart;
+        req.header.status = 0;
+        req.header.seq = 1;
+        req.header.payloadLen = 0;
+
+        lcsp::Frame resp = service.handleRequest(req);
+        if (resp.header.status == lcsp::toWire(lcsp::StatusCode::Ok)) {
+            std::cout << "[lcspd] auto-start: stream started" << std::endl;
+        } else {
+            std::cout << "[lcspd] auto-start: STREAM_START failed, status=0x"
+                      << std::hex << resp.header.status << std::dec
+                      << " (camera may not be ready; run 'camera_cli stop' then 'start' later)"
+                      << std::endl;
+        }
+    }
 
     while (!g_stopRequested) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));

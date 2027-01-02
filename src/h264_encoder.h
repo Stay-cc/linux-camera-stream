@@ -1,6 +1,7 @@
 #ifndef H264_ENCODER_H
 #define H264_ENCODER_H
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -34,6 +35,9 @@ public:
     // 返回 true 表示成功（可能产出 0 或多段 H.264 数据）
     bool encode(const uint8_t* yuyv, int yuyvSize, std::vector<uint8_t>& out);
 
+    // 请求下一帧强制编码为 I 帧（设备重连恢复后调用，方便客户端立刻重新解码）
+    void requestKeyFrame() { m_forceKeyFrame.store(true); }
+
     // 冲刷编码器剩余的缓冲数据（结束时调用）
     bool flush(std::vector<uint8_t>& out);
 
@@ -53,6 +57,7 @@ private:
     int m_width = 0;
     int m_height = 0;
     int64_t m_pts = 0;   // 递增的时间戳，编码器需要
+    std::atomic<bool> m_forceKeyFrame{false}; // 下一帧是否强制 I 帧
 };
 
 #endif // H264_ENCODER_H

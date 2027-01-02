@@ -21,6 +21,7 @@ bool H264Encoder::init(int width, int height, int fps, int bitrate) {
 
     m_width = width;
     m_height = height;
+    m_forceKeyFrame.store(false);
 
     // 1. 找到 H.264 编码器
     const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_H264);
@@ -102,7 +103,10 @@ bool H264Encoder::encode(const uint8_t* yuyv, int yuyvSize, std::vector<uint8_t>
     sws_scale(m_swsCtx, srcSlice, srcStride, 0, m_height,
               m_frame->data, m_frame->linesize);
 
-    // 2. 设置时间戳，并送帧给编码器
+    // 2. 设置时间戳与帧类型，并送帧给编码器
+    //    重连后下一帧强制为 I 帧（IDR），避免客户端在断流后只能等下一个 GOP
+    const bool forceKey = m_forceKeyFrame.exchange(false);
+    m_frame->pict_type = forceKey ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     m_frame->pts = m_pts++;
     int ret = avcodec_send_frame(m_codecCtx, m_frame);
     if (ret < 0) {
@@ -154,4 +158,5 @@ void H264Encoder::close() {
     if (m_frame) { av_frame_free(&m_frame); m_frame = nullptr; }
     if (m_codecCtx) { avcodec_free_context(&m_codecCtx); m_codecCtx = nullptr; }
     m_pts = 0;
+    m_forceKeyFrame.store(false);
 }

@@ -1,0 +1,24 @@
+[Unit]
+Description=LCSP Camera Control Server (linux-camera-stream)
+Documentation=https://github.com/Stay-cc/linux-camera-stream
+After=network-online.target
+Wants=network-online.target
+# 60 秒内连续失败 5 次后进入 failed，避免摄像头不在时无限重启刷日志
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=@BIN_DIR@/camera_control_server --port @PORT@ --dev @DEV@ --width 640 --height 480 --fps 25 --kbps 1000 --ring 8 --queue spsc --auto-start
+Restart=on-failure
+RestartSec=2
+# 允许访问 /dev/video*
+SupplementaryGroups=video
+# 日志统一交给 journald（由 journald 负责轮转）
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lcspd
+
+[Install]
+WantedBy=multi-user.target
