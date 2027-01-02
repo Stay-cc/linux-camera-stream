@@ -370,6 +370,17 @@ bash scripts/bench_stream.sh 15 50 8   # 高负载：模拟编码 50ms/帧（超
 - **CPU/内存**：高负载下 CPU 均值反而更低（3.0%~4.0%，因为 50ms 是 sleep 模拟、不占 CPU），峰值 8.6%；RSS 稳定在 44MB 左右，15 秒内无明显增长；
 - spsc 的 CPU 略高于 locked，来自空队列的退避轮询等待，但峰值仍低于 10%；`编码 ms/帧` 统计的是 `H264Encoder::encode()` 本身，不含模拟延迟。
 
+**编码延迟分布（P95 统计）**：`CapturePipeline` 保留最近 600 帧编码耗时，每秒计算 avg / P95 / P99 / max，并通过 `status` / `EVENT_STREAM_STATS` 暴露。640×480@25fps 稳定运行后 `camera_cli status` 实测一组数据（单位 ms）：
+
+| 指标 | 数值 |
+|---|---:|
+| 编码平均 | 0.84 |
+| P95 | 1.39 |
+| P99 | 2.28 |
+| 最大 | 4.34 |
+
+即正常档位下单帧编码平均约 0.8~1.0ms，P95 约 1.4ms；`scripts/bench_stream.sh` 的汇总表也已增加 `P95(ms)` 列，可在 Ubuntu 上重新运行采集完整对照数据。
+
 ---
 
 ## 设备断连重连与 systemd 服务
