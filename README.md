@@ -38,7 +38,8 @@ linux-camera-stream/
 ├── tests/                        # 协议/RTP/环形缓冲区/帧队列单测
 └── scripts/
     ├── setup_virtual_camera.sh   # 搭建 v4l2loopback 虚拟摄像头
-    ├── bench_stream.sh           # 端到端基准（fps/丢帧/CPU/RSS/编码耗时）
+    ├── bench_stream.sh           # 端到端基准（fps/丢帧/CPU/RSS/编码耗时/P95）
+    ├── bench_soak.sh             # 长时间稳定性测试（soak，默认 10 分钟）
     └── install_systemd.sh        # 安装并启用 lcspd.service
 ```
 
@@ -501,3 +502,30 @@ encode_ms=1.03 encode_p95_ms=1.20 encode_p99_ms=1.35 encode_max_ms=2.10
 sudo logrotate -f /etc/logrotate.d/lcspd
 ls -l /var/log/lcspd/     # 预期出现 lcspd.log.1（或 .gz），服务仍在运行
 ```
+
+### 4. 长时间稳定性测试（bench_soak.sh）
+
+用于补齐“连续运行是否稳定”的数据，默认只跑 `spsc` 队列，每隔固定间隔采样一次：
+
+```bash
+# 先停掉 systemd 服务（占用 9000 端口），并保持喂流终端运行
+sudo systemctl stop lcspd
+cd ~/linux-camera-stream
+
+# 15 分钟，每 5 秒采样，正常负载
+bash scripts/bench_soak.sh 15 5 0
+
+# 快速试跑 30 秒（验证脚本和流程）
+DURATION_SEC=30 bash scripts/bench_soak.sh 1 2 0
+```
+
+脚本关闭内置 RTSP（`--rtsp-port 0`），只聚焦采集 + 编码流水线，采集并汇总：
+
+- 帧率：平均 / 最小 / 最大；
+- 帧数：采样期间采集帧数、丢帧、队列丢帧；
+- 重连：恢复次数与尝试次数；
+- CPU：平均 / 峰值（`/proc/<pid>/stat`）；
+- RSS：起始 / 结束 / 峰值 / 变化量（判断长时间运行是否持续上涨）；
+- 编码耗时：平均、P95 均值、P95 最大（`camera_cli status` 的 `encode_ms / encode_p95_ms`）。
+
+结束时输出一张汇总表并写入 `/tmp/lcsp_soak_summary.txt`，逐次采样明细在 `/tmp/lcsp_soak.metrics`（列：`elapsed frames dropped fps reconnect reconnect_attempts queue_drops rss_kb cpu encode_ms encode_p95_ms`），服务端日志在 `/tmp/lcsp_soak.log`。
