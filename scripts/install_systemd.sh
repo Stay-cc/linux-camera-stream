@@ -63,18 +63,12 @@ if [ -f "$LOGROTATE_SRC" ]; then
     echo "已安装日志轮转配置：$LOGROTATE_DST"
 fi
 
-# LogsDirectory=lcspd 会创建 /var/log/lcspd；先确保目录存在并允许 adm 组读取，
-# 便于普通用户直接 tail 日志（Ubuntu 默认用户通常在 adm 组）
+# LogsDirectory=lcspd 会创建 /var/log/lcspd。这里设为 0755/0644：
+# 不依赖用户是否在 adm 组、也无需重新登录，普通用户可以直接 tail 日志。
 mkdir -p /var/log/lcspd
-if getent group adm >/dev/null 2>&1; then
-    chgrp adm /var/log/lcspd 2>/dev/null || true
-    chmod 0750 /var/log/lcspd
-    touch /var/log/lcspd/lcspd.log
-    chgrp adm /var/log/lcspd/lcspd.log 2>/dev/null || true
-    chmod 0640 /var/log/lcspd/lcspd.log
-else
-    chmod 0750 /var/log/lcspd
-fi
+chmod 0755 /var/log/lcspd
+touch /var/log/lcspd/lcspd.log
+chmod 0644 /var/log/lcspd/lcspd.log
 
 systemctl daemon-reload
 systemctl enable lcspd.service

@@ -9,5 +9,5 @@
     compress
     delaycompress
     copytruncate
-    create 0640 root adm
+    create 0644 root root
 }
