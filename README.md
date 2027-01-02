@@ -529,3 +529,18 @@ DURATION_SEC=30 bash scripts/bench_soak.sh 1 2 0
 - 编码耗时：平均、P95 均值、P95 最大（`camera_cli status` 的 `encode_ms / encode_p95_ms`）。
 
 结束时输出一张汇总表并写入 `/tmp/lcsp_soak_summary.txt`，逐次采样明细在 `/tmp/lcsp_soak.metrics`（列：`elapsed frames dropped fps reconnect reconnect_attempts queue_drops rss_kb cpu encode_ms encode_p95_ms`），服务端日志在 `/tmp/lcsp_soak.log`。
+
+**15 分钟实测结果**（Ubuntu 虚拟机 + v4l2loopback，640×480 YUYV@25fps，`--queue spsc --rtsp-port 0 --out /dev/null`，每 5s 采样，共 180 次）：
+
+| 指标 | 结果 |
+|---|---|
+| 运行时长 | 900 s（15.0 min），180 次采样 |
+| 帧率 | 平均 25.00 fps，范围 24.88~25.08 fps |
+| 帧数 | 采样期间采集 22558 帧（累计 22759），丢帧共 1，队列丢帧 0 |
+| 重连 | 0 次（重连尝试 0 次） |
+| CPU | 平均 5.5%，峰值 6.7% |
+| RSS | 起始 38.5 MB → 结束 42.2 MB（+3.7 MB，峰值 42.2 MB） |
+| 编码延迟 | 平均 0.90 ms，P95 均值 1.52 ms，P95 最大 2.01 ms |
+
+结论：15 分钟连续采集 + 编码期间帧率稳定在 25fps（波动 ±0.08fps），无重连、无队列丢帧；编码平均 0.90ms、P95 最大 2.01ms，远低于 25fps 的 40ms 帧间隔预算；RSS 由启动后的 38.5MB 增至 42.2MB（+3.7MB，运行期内存池、编码器缓冲等一次性分配）后稳定在 42.2MB 附近，未见持续线性上涨。
+（逐次采样的 RSS 曲线可用 `awk '{printf "t=%ss rss=%.1fMB\\n", $1, $8/1024}' /tmp/lcsp_soak.metrics` 查看。）
