@@ -18,7 +18,8 @@ SupplementaryGroups=video
 # 日志写入 /var/log/lcspd/lcspd.log（由 LogsDirectory 自动创建目录），
 # 轮转由 /etc/logrotate.d/lcspd 负责；systemd 自身的启停信息仍可在 journalctl -u lcspd 查看
 LogsDirectory=lcspd
-LogsDirectoryMode=0750
+# 必须保持 0755：systemd 每次启动都会按此值重设目录权限（之前 0750 导致普通用户无法 tail）
+LogsDirectoryMode=0755
 StandardOutput=append:/var/log/lcspd/lcspd.log
 StandardError=append:/var/log/lcspd/lcspd.log
 SyslogIdentifier=lcspd
