@@ -2,6 +2,7 @@
 #define LCSP_RTSP_SERVER_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -46,6 +47,8 @@ private:
         uint16_t serverRtpPort = 0;
         std::string id;
         bool playing = false;
+        // 最近活跃时间：收到该会话 RTSP 请求（含保活）或成功发送 RTP 时刷新
+        std::chrono::steady_clock::time_point lastActivity;
     };
 
     struct ControlConn {
@@ -68,6 +71,9 @@ private:
     std::atomic<bool> m_running;
     int m_fps;
     uint32_t m_nextSessionId;
+    // 会话超时时间与客户端上限（默认 60s / 16 个，可用环境变量覆盖便于测试）
+    int m_sessionTimeoutSec;
+    size_t m_maxSessions;
 
     RtpPacketizer m_packetizer;
 

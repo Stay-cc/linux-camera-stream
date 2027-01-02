@@ -122,17 +122,27 @@ void printEvent(const Frame& frame) {
             break;
         }
         case MessageCode::EventStreamStats: {
-            uint64_t frames = 0, dropped = 0;
+            uint64_t frames = 0, dropped = 0, reconnect = 0, queueDrops = 0;
             uint16_t fpsX100 = 0;
+            uint32_t encodeMsX100 = 0;
             const TlvView* v = findTlv(tlvs, tag::kFrameCount);
             if (v) readU64(*v, frames);
             v = findTlv(tlvs, tag::kDropCount);
             if (v) readU64(*v, dropped);
             v = findTlv(tlvs, tag::kActualFpsX100);
             if (v) readU16(*v, fpsX100);
+            v = findTlv(tlvs, tag::kReconnectCount);
+            if (v) readU64(*v, reconnect);
+            v = findTlv(tlvs, tag::kQueueDropCount);
+            if (v) readU64(*v, queueDrops);
+            v = findTlv(tlvs, tag::kEncodeMsX100);
+            if (v) readU32(*v, encodeMsX100);
             std::cout << "[EVENT] stats frames=" << frames
                       << " dropped=" << dropped
-                      << " actual_fps=" << (fpsX100 / 100.0) << std::endl;
+                      << " actual_fps=" << (fpsX100 / 100.0)
+                      << " reconnect=" << reconnect
+                      << " queue_drops=" << queueDrops
+                      << " encode_ms=" << (encodeMsX100 / 100.0) << std::endl;
             break;
         }
         case MessageCode::EventParamChanged: {
@@ -277,8 +287,9 @@ bool cmdStatus(CameraClient& client) {
     uint8_t state = 255;
     std::string url, codec, streamError;
     uint16_t width = 0, height = 0, fps = 0, fpsX100 = 0;
-    uint32_t bitrate = 0;
-    uint64_t frames = 0, dropped = 0;
+    uint32_t bitrate = 0, encodeMsX100 = 0;
+    uint64_t frames = 0, dropped = 0, reconnect = 0, reconnectAttempts = 0,
+             queueDrops = 0;
     const TlvView* v = findTlv(tlvs, tag::kState);
     if (v) readU8(*v, state);
     v = findTlv(tlvs, tag::kStreamUrl);
@@ -299,6 +310,14 @@ bool cmdStatus(CameraClient& client) {
     if (v) readU64(*v, dropped);
     v = findTlv(tlvs, tag::kActualFpsX100);
     if (v) readU16(*v, fpsX100);
+    v = findTlv(tlvs, tag::kReconnectCount);
+    if (v) readU64(*v, reconnect);
+    v = findTlv(tlvs, tag::kReconnectAttempts);
+    if (v) readU64(*v, reconnectAttempts);
+    v = findTlv(tlvs, tag::kQueueDropCount);
+    if (v) readU64(*v, queueDrops);
+    v = findTlv(tlvs, tag::kEncodeMsX100);
+    if (v) readU32(*v, encodeMsX100);
     v = findTlv(tlvs, tag::kStreamError);
     if (v) readString(*v, streamError);
 
@@ -307,7 +326,11 @@ bool cmdStatus(CameraClient& client) {
               << " " << width << "x" << height << " fps=" << fps
               << " bitrate=" << bitrate << " codec=" << codec
               << " frames=" << frames << " dropped=" << dropped
-              << " actual_fps=" << (fpsX100 / 100.0) << std::endl;
+              << " actual_fps=" << (fpsX100 / 100.0)
+              << " reconnect=" << reconnect
+              << " reconnect_attempts=" << reconnectAttempts
+              << " queue_drops=" << queueDrops
+              << " encode_ms=" << (encodeMsX100 / 100.0) << std::endl;
     if (!streamError.empty()) {
         std::cout << "stream_error=" << streamError << std::endl;
     }

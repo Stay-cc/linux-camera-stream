@@ -179,6 +179,10 @@
 | 0x3009 | CODEC | string | 编码名，如 `"H264"` |
 | 0x300A | ACTUAL_FPS_X100 | u16 | 实际帧率×100，如 2500=25.00fps |
 | 0x300B | STREAM_ERROR | string | 流错误描述（可选） |
+| 0x300C | RECONNECT_COUNT | u64 | 设备断连后重连成功恢复出帧的次数 |
+| 0x300D | RECONNECT_ATTEMPTS | u64 | 重开设备的尝试次数 |
+| 0x300E | QUEUE_DROP_COUNT | u64 | SPSC 队列满时丢弃的新帧数 |
+| 0x300F | ENCODE_MS_X100 | u32 | 单帧编码平均耗时×100（单位 0.01ms，如 103=1.03ms） |
 
 ### 5.3 参数 ID 表（v1）
 | PARAM_ID | 含义 | V4L2 对照 | 类型 | 备注 |
@@ -204,7 +208,7 @@
 | 0x0011 | GET_PARAM_CAPABILITIES | 空 | 重复 PARAM_DESC | 任意 |
 | 0x0020 | GET_PARAM | PARAM_ID | PARAM_ID, PARAM_VALUE | STREAMING（M3：先启动流再读参数；IDLE 返回 INVALID_STATE） |
 | 0x0021 | SET_PARAM | PARAM_ID, PARAM_VALUE | PARAM_ID, PARAM_VALUE（生效值） | STREAMING（M3：先启动流再设参数；只读/越界/驱动拒绝返回错误） |
-| 0x0030 | GET_STREAM_STATUS | 空 | STATE, STREAM_URL, WIDTH, HEIGHT, FPS, BITRATE, CODEC, FRAME_COUNT, DROP_COUNT, ACTUAL_FPS_X100 | 任意 |
+| 0x0030 | GET_STREAM_STATUS | 空 | STATE, STREAM_URL, WIDTH, HEIGHT, FPS, BITRATE, CODEC, FRAME_COUNT, DROP_COUNT, ACTUAL_FPS_X100, RECONNECT_COUNT, RECONNECT_ATTEMPTS, QUEUE_DROP_COUNT, ENCODE_MS_X100 | 任意 |
 | 0x0031 | STREAM_CONFIGURE | WIDTH, HEIGHT, FPS, BITRATE | 回显生效配置（同名 tag） | 仅 IDLE；否则 INVALID_STATE |
 | 0x0032 | STREAM_START | 空 | STREAM_URL, STATE | 仅 IDLE；STREAMING 幂等返回当前 URL；STARTING/STOPPING 返回 BUSY；ERROR 需先 STOP |
 | 0x0033 | STREAM_STOP | 空 | 空 | STREAMING→IDLE；IDLE 幂等 OK；ERROR→清理后 IDLE；STARTING/STOPPING 返回 BUSY |
@@ -248,7 +252,7 @@
 | cmd_id | 名称 | payload | 触发时机 |
 |---|---|---|---|
 | 0x8001 | EVENT_STREAM_STATE | STATE, STREAM_URL（可选）, STREAM_ERROR（可选） | 状态迁移：STARTING/STREAMING/STOPPING/IDLE/ERROR |
-| 0x8002 | EVENT_STREAM_STATS | FRAME_COUNT, DROP_COUNT, ACTUAL_FPS_X100 | 约 1 秒一次（STREAMING 时） |
+| 0x8002 | EVENT_STREAM_STATS | FRAME_COUNT, DROP_COUNT, ACTUAL_FPS_X100, RECONNECT_COUNT, RECONNECT_ATTEMPTS, QUEUE_DROP_COUNT, ENCODE_MS_X100 | 约 1 秒一次（STREAMING 时） |
 | 0x8003 | EVENT_PARAM_CHANGED | PARAM_ID, PARAM_VALUE | 参数被修改成功后（包括其他客户端修改） |
 
 事件队列要求：
@@ -293,6 +297,15 @@
 - 重连后**不自动重放 SET/START 等非幂等操作**；先查询设备信息、参数、流状态恢复 UI；
 - 旧连接上的 pending 请求全部以“连接断开”失败返回，避免 UI 永久转圈；
 - 每个新 TCP 连接独立维护接收缓冲区与事件序号；会话不跨连接保存（相机状态由设备本身保持）。
+
+### 9.4 RTSP 客户端会话管理（内置 RTSP 服务端）
+
+- 每个客户端 RTSP 控制连接一个线程，`SETUP` 创建会话（分配 UDP RTP 端口 + Session ID），`PLAY/PAUSE/TEARDOWN` 控制推流；
+- **会话超时**：响应头返回 `Session: <id>;timeout=60`；收到该会话的 RTSP 请求（`OPTIONS`/`GET_PARAMETER` 等保活）或成功发送 RTP 时刷新 `lastActivity`；如果 60s 内既无请求也没有 RTP 发送（例如 SETUP 后未 PLAY、或 PAUSE 后长期空闲），则释放 UDP 端口和会话并关闭控制连接；
+- **客户端上限**：默认同时最多 16 个会话（可用 `LCSP_RTSP_MAX_CLIENTS` 覆盖），超出时 `SETUP` 返回 `503 Service Unavailable` + `Retry-After: 5`；
+- **环境变量**：`LCSP_RTSP_SESSION_TIMEOUT`（默认 60s，最小 5s）、`LCSP_RTSP_MAX_CLIENTS`（默认 16）便于测试；
+- **空闲连接回收**：尚未建立会话且 30s 内没有任何请求的控制连接会被关闭；
+- **异常断开**：控制连接断开（`recv == 0` 或出错）或 `TEARDOWN` 时清理会话、关闭 RTP socket。
 
 ---
 

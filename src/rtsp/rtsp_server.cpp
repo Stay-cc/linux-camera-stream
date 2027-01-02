@@ -25,6 +25,26 @@ namespace lcsp {
 
 namespace {
 
+// 会话与控制连接的默认超时（可用环境变量覆盖，便于测试）
+const int kDefaultSessionTimeoutSec = 60;
+const size_t kDefaultMaxSessions = 16;
+const int kControlIdleTimeoutSec = 30;
+
+int rtspEnvInt(const char* name, int fallback, int minValue, int maxValue) {
+    const char* text = std::getenv(name);
+    if (text == nullptr || *text == '\0') {
+        return fallback;
+    }
+    char* end = nullptr;
+    long value = std::strtol(text, &end, 10);
+    if (end == text) {
+        return fallback;
+    }
+    if (value < minValue) value = minValue;
+    if (value > maxValue) value = maxValue;
+    return static_cast<int>(value);
+}
+
 struct RtspRequest {
     std::string method;
     std::string url;
@@ -183,7 +203,14 @@ RtspServer::RtspServer(uint16_t port)
       m_running(false),
       m_fps(25),
       m_nextSessionId(1),
-      m_packetizer(0x4C435350u, 96, 1200) {}
+      m_sessionTimeoutSec(kDefaultSessionTimeoutSec),
+      m_maxSessions(kDefaultMaxSessions),
+      m_packetizer(0x4C435350u, 96, 1200) {
+    m_sessionTimeoutSec = rtspEnvInt("LCSP_RTSP_SESSION_TIMEOUT",
+                                     kDefaultSessionTimeoutSec, 5, 3600);
+    m_maxSessions = static_cast<size_t>(rtspEnvInt(
+        "LCSP_RTSP_MAX_CLIENTS", static_cast<int>(kDefaultMaxSessions), 1, 256));
+}
 
 RtspServer::~RtspServer() {
     stop();
@@ -409,6 +436,9 @@ void RtspServer::cleanupSession(const std::shared_ptr<Session>& session) {
         ::close(session->rtpFd);
         session->rtpFd = -1;
     }
+    if (!session->id.empty()) {
+        std::cout << "[RtspServer] session closed: " << session->id << std::endl;
+    }
 }
 
 bool RtspServer::buildSdp(int timeoutMs, std::string& sdp) {
@@ -514,12 +544,15 @@ void RtspServer::onEncodedData(const uint8_t* data, size_t size, uint32_t frameI
                      reinterpret_cast<const struct sockaddr*>(&session->clientAddr),
                      sizeof(session->clientAddr));
         }
+        // 正在持续收流的 PLAY 会话也算活跃，避免某些客户端不发 RTSP 保活时被误回收
+        session->lastActivity = std::chrono::steady_clock::now();
     }
 }
 
 void RtspServer::handleClient(std::shared_ptr<ControlConn> conn, struct sockaddr_in peer) {
     std::string buffer;
     std::shared_ptr<Session> session;
+    auto lastRequest = std::chrono::steady_clock::now();
 
     while (m_running.load()) {
         int fd = -1;
@@ -535,7 +568,34 @@ void RtspServer::handleClient(std::shared_ptr<ControlConn> conn, struct sockaddr
         }
         if (n < 0) {
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // SO_RCVTIMEO 到期：定期检查会话是否超时（客户端异常退出、
+                // 不再发保活请求时回收会话）以及空闲控制连接
+                const auto now = std::chrono::steady_clock::now();
+                if (session) {
+                    bool expired = false;
+                    {
+                        std::lock_guard<std::mutex> slock(session->mtx);
+                        const long long idleSec = std::chrono::duration_cast<
+                            std::chrono::seconds>(now - session->lastActivity).count();
+                        expired = (idleSec >= m_sessionTimeoutSec);
+                    }
+                    if (expired) {
+                        std::cout << "[RtspServer] session timeout (" << m_sessionTimeoutSec
+                                  << "s), release session" << std::endl;
+                        cleanupSession(session);
+                        session.reset();
+                        break; // 关闭超时的控制连接
+                    }
+                } else {
+                    const long long idleSec = std::chrono::duration_cast<
+                        std::chrono::seconds>(now - lastRequest).count();
+                    if (idleSec >= kControlIdleTimeoutSec) {
+                        break; // 尚未建立会话的空闲连接，回收线程
+                    }
+                }
+                continue;
+            }
             break;
         }
         buffer.append(recvBuf, static_cast<size_t>(n));
@@ -564,6 +624,13 @@ void RtspServer::handleClient(std::shared_ptr<ControlConn> conn, struct sockaddr
             }
             buffer.erase(0, totalLen);
 
+            const auto now = std::chrono::steady_clock::now();
+            lastRequest = now;
+            if (session) {
+                std::lock_guard<std::mutex> slock(session->mtx);
+                session->lastActivity = now;
+            }
+
             const std::string cseq = headerValue(req, "cseq");
             const std::string transport = headerValue(req, "transport");
             const std::string url = req.url;
@@ -591,6 +658,22 @@ void RtspServer::handleClient(std::shared_ptr<ControlConn> conn, struct sockaddr
                     sendRaw(*conn, makeResponse(200, cseq, headers, sdp));
                 }
             } else if (req.method == "SETUP") {
+                // 未建立会话的新连接先检查客户端上限，超过则返回 503
+                if (!session) {
+                    size_t activeSessions = 0;
+                    {
+                        std::lock_guard<std::mutex> slock(m_sessionsMutex);
+                        activeSessions = m_sessions.size();
+                    }
+                    if (activeSessions >= m_maxSessions) {
+                        std::vector<std::pair<std::string, std::string> > headers;
+                        headers.push_back(std::make_pair("Retry-After", "5"));
+                        std::cout << "[RtspServer] max sessions reached ("
+                                  << m_maxSessions << "), reject SETUP" << std::endl;
+                        sendRaw(*conn, makeResponse(503, cseq, headers, ""));
+                        continue;
+                    }
+                }
                 std::string lowerTransport = toLower(transport);
                 if (lowerTransport.find("tcp") != std::string::npos) {
                     sendRaw(*conn, makeResponse(461, cseq,
@@ -634,6 +717,7 @@ void RtspServer::handleClient(std::shared_ptr<ControlConn> conn, struct sockaddr
                                 newSession->clientAddr = peer;
                                 newSession->clientAddr.sin_port = htons(clientPort);
                                 newSession->playing = false;
+                                newSession->lastActivity = now;
 
                                 {
                                     std::lock_guard<std::mutex> slock(m_sessionsMutex);
@@ -659,7 +743,8 @@ void RtspServer::handleClient(std::shared_ptr<ControlConn> conn, struct sockaddr
                                 std::vector<std::pair<std::string, std::string> > headers;
                                 headers.push_back(std::make_pair("Transport", tr.str()));
                                 headers.push_back(std::make_pair(
-                                    "Session", newSession->id + ";timeout=60"));
+                                    "Session", newSession->id + ";timeout=" +
+                                                   std::to_string(m_sessionTimeoutSec)));
                                 sendRaw(*conn, makeResponse(200, cseq, headers, ""));
                             }
                         }

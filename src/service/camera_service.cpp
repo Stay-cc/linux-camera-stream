@@ -219,6 +219,13 @@ bool CameraService::buildStatsEvent(Frame& out) {
     b.addU64(tag::kFrameCount, m_pipeline->totalFrames());
     b.addU64(tag::kDropCount, m_pipeline->droppedFrames());
     b.addU16(tag::kActualFpsX100, m_pipeline->actualFpsX100());
+    b.addU64(tag::kReconnectCount, m_pipeline->reconnectCount());
+    b.addU64(tag::kReconnectAttempts, m_pipeline->reconnectAttempts());
+    b.addU64(tag::kQueueDropCount, m_pipeline->queueDroppedFrames());
+    unsigned long encodeMsX100 =
+        static_cast<unsigned long>(m_pipeline->encodeAvgMs() * 100.0 + 0.5);
+    if (encodeMsX100 > 0xFFFFFFFFul) encodeMsX100 = 0xFFFFFFFFul;
+    b.addU32(tag::kEncodeMsX100, static_cast<uint32_t>(encodeMsX100));
     out = makeEvent(MessageCode::EventStreamStats, b);
     return true;
 }
@@ -405,10 +412,21 @@ Frame CameraService::handleRequestLocked(const Frame& request, std::vector<Frame
             uint64_t frames = m_lastFrames;
             uint64_t dropped = m_lastDropped;
             uint16_t fpsX100 = m_lastFpsX100;
+            uint64_t reconnectCount = 0;
+            uint64_t reconnectAttempts = 0;
+            uint64_t queueDrops = 0;
+            uint32_t encodeMsX100 = 0;
             if (m_pipeline) {
                 frames = m_pipeline->totalFrames();
                 dropped = m_pipeline->droppedFrames();
                 fpsX100 = m_pipeline->actualFpsX100();
+                reconnectCount = m_pipeline->reconnectCount();
+                reconnectAttempts = m_pipeline->reconnectAttempts();
+                queueDrops = m_pipeline->queueDroppedFrames();
+                unsigned long encode = static_cast<unsigned long>(
+                    m_pipeline->encodeAvgMs() * 100.0 + 0.5);
+                if (encode > 0xFFFFFFFFul) encode = 0xFFFFFFFFul;
+                encodeMsX100 = static_cast<uint32_t>(encode);
             }
 
             TlvBuilder b;
@@ -422,6 +440,10 @@ Frame CameraService::handleRequestLocked(const Frame& request, std::vector<Frame
             b.addU64(tag::kFrameCount, frames);
             b.addU64(tag::kDropCount, dropped);
             b.addU16(tag::kActualFpsX100, fpsX100);
+            b.addU64(tag::kReconnectCount, reconnectCount);
+            b.addU64(tag::kReconnectAttempts, reconnectAttempts);
+            b.addU64(tag::kQueueDropCount, queueDrops);
+            b.addU32(tag::kEncodeMsX100, encodeMsX100);
             if (!m_lastError.empty()) {
                 b.addString(tag::kStreamError, m_lastError);
             }

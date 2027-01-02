@@ -18,6 +18,7 @@ linux-camera-stream/
 ├── CMakeLists.txt
 ├── docs/control_protocol.md      # LCSP/1 控制协议设计
 ├── deploy/lcspd.service.in       # systemd 服务模板（开机自启动）
+├── deploy/logrotate.d/lcspd      # 日志轮转配置（按周或 10MB，保留 4 份）
 ├── bench/bench_queue.cpp         # 队列基准：locked vs spsc 吞吐/时延 + 过载模拟
 ├── src/
 │   ├── camera_capture.h/.cpp     # V4L2 采集（mmap 多缓冲）
@@ -407,14 +408,14 @@ cd ..
 sudo bash scripts/install_systemd.sh
 ```
 
-脚本会按当前项目路径、端口（默认 9000）、设备（默认 `/dev/video0`）填充模板，写入 `/etc/systemd/system/lcspd.service`，执行 `daemon-reload` → `enable` → `restart`，并打印服务状态与最近日志。
+脚本会按当前项目路径、端口（默认 9000）、设备（默认 `/dev/video0`）填充模板，写入 `/etc/systemd/system/lcspd.service`，安装 `/etc/logrotate.d/lcspd`，执行 `daemon-reload` → `enable` → `restart`，并打印服务状态与最近日志。
 
 服务配置要点：
 
 - `Type=simple`，`Restart=on-failure`、`RestartSec=2`，`StartLimitIntervalSec=60` / `StartLimitBurst=5`（避免摄像头不在时无限重启）；
 - `ExecStart=.../camera_control_server ... --queue spsc --auto-start`；若启动时摄像头未就绪，auto-start 会打印失败日志但进程保持运行，设备出现后执行 `camera_cli stop` 再 `camera_cli start` 即可；
 - `SupplementaryGroups=video` 允许访问 `/dev/video*`；
-- 日志走 journald（`StandardOutput=journal`），**轮转由 journald 自动管理**；
+- **日志与轮转**：服务日志写入 `/var/log/lcspd/lcspd.log`（`LogsDirectory=lcspd` + `StandardOutput=append:`）；`/etc/logrotate.d/lcspd` 配置为按周或超过 10MB 轮转、保留 4 份、压缩，`copytruncate` 保证进程无需重启；`journalctl -u lcspd` 仍可查看 systemd 的启停/重启记录；
 - `SIGTERM` 由服务端信号处理捕获，`systemctl stop/restart` 会走优雅退出流程。
 
 常用管理命令：
@@ -423,8 +424,11 @@ sudo bash scripts/install_systemd.sh
 systemctl status lcspd
 systemctl restart lcspd
 systemctl stop lcspd
-journalctl -u lcspd -f
-sudo systemctl disable --now lcspd   # 取消开机自启动并停止
+tail -f /var/log/lcspd/lcspd.log            # 应用日志
+journalctl -u lcspd -n 50 --no-pager        # systemd 启停记录
+sudo logrotate -f /etc/logrotate.d/lcspd    # 手动触发一次轮转验证
+ls -l /var/log/lcspd/                       # 轮转后应出现 .1 / .gz 文件
+sudo systemctl disable --now lcspd          # 取消开机自启动并停止
 ```
 
 注意事项：
@@ -432,3 +436,51 @@ sudo systemctl disable --now lcspd   # 取消开机自启动并停止
 - 项目位于 VMware 共享目录 `/mnt/hgfs/...` 时，开机阶段共享目录可能尚未挂载。要完整验证开机自启，建议先复制到虚拟机本地目录（如 `~/linux-camera-stream` 或 `/opt/linux-camera-stream`）重新编译后再运行安装脚本（脚本会给出提示）；
 - 开机时若 `/dev/video0` 不存在，服务进程本身仍会启动（`ping` 可通），只是 auto-start 失败；真实 UVC 摄像头一般由 udev 自动创建节点；
 - 安装前先停掉手动启动的 `camera_control_server`，避免 9000/8554 端口冲突。
+
+### 3. RTSP 客户端会话管理与运行状态监控
+
+**RTSP 会话管理**（`src/rtsp/rtsp_server.cpp`）：
+
+- 会话超时：`SETUP` 响应返回 `Session: <id>;timeout=60`；收到该会话的 RTSP 保活请求或成功发送 RTP 都会刷新活跃时间。若 60s 内既无请求也没有 RTP 发送（如 SETUP 后未 PLAY、或 PAUSE 后长期空闲），服务端释放 RTP 端口并移除会话；
+- 客户端上限：同时最多 **16** 个会话，第 17 个 `SETUP` 返回 `503 Service Unavailable` + `Retry-After: 5`；
+- 空闲连接回收：尚未建立会话、30s 内无任何请求的控制连接会被关闭，避免线程泄漏；
+- 异常断连：控制连接断开或收到 `TEARDOWN` 时立即清理会话。
+
+验证：
+
+```bash
+# 同时开多个 ffplay 拉流，服务端日志会为每个客户端建立会话；关闭 ffplay 后打印 session closed
+ffplay rtsp://127.0.0.1:8554/live &
+ffplay rtsp://127.0.0.1:8554/live &
+
+# 测试会话超时 / 客户端上限：可用环境变量缩短超时、降低上限后重启服务
+LCSP_RTSP_SESSION_TIMEOUT=5 LCSP_RTSP_MAX_CLIENTS=1 \
+    ./camera_control_server --port 9000 --dev /dev/video0 --auto-start
+# 再开第 2 个 ffplay 会被 503 拒绝；PAUSE 后 5s 无请求也无 RTP，日志出现 session timeout
+```
+
+**运行状态监控**（LCSP/1 新增 TLV）：
+
+`GET_STREAM_STATUS`（`camera_cli status`）和每秒 `EVENT_STREAM_STATS`（`camera_cli watch`）新增：
+
+| TLV | 字段 | 含义 |
+|---|---|---|
+| 0x300C | RECONNECT_COUNT | 设备断连重连成功恢复次数 |
+| 0x300D | RECONNECT_ATTEMPTS | 重开设备的尝试次数 |
+| 0x300E | QUEUE_DROP_COUNT | SPSC 队列满丢弃的新帧数 |
+| 0x300F | ENCODE_MS_X100 | 单帧编码平均耗时 ×100（0.01ms） |
+
+`camera_cli status` 输出示例：
+
+```text
+state=STREAMING url=rtsp://127.0.0.1:8554/live 640x480 fps=25 bitrate=1000000 codec=H264 \
+frames=1234 dropped=0 actual_fps=25.00 reconnect=0 reconnect_attempts=0 queue_drops=0 encode_ms=1.03
+```
+
+**日志轮转验证**：
+
+```bash
+# 服务运行产生日志后
+sudo logrotate -f /etc/logrotate.d/lcspd
+ls -l /var/log/lcspd/     # 预期出现 lcspd.log.1（或 .gz），服务仍在运行
+```
