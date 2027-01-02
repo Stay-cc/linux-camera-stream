@@ -113,8 +113,11 @@ const uint16_t kActualFpsX100   = 0x300A;
 const uint16_t kStreamError     = 0x300B;
 const uint16_t kReconnectCount  = 0x300C;  // u64：断连重连成功恢复次数
 const uint16_t kReconnectAttempts = 0x300D; // u64：重开设备的尝试次数
-const uint16_t kQueueDropCount  = 0x300E;  // u64：队列满丢弃的新帧数
-const uint16_t kEncodeMsX100    = 0x300F;  // u32：单帧编码平均耗时（0.01ms）
+const uint16_t kQueueDropCount    = 0x300E;  // u64：队列满丢弃的新帧数
+const uint16_t kEncodeMsX100      = 0x300F;  // u32：单帧编码平均耗时（0.01ms）
+const uint16_t kEncodeP95MsX100   = 0x3010;  // u32：编码耗时 P95（0.01ms，最近 600 帧）
+const uint16_t kEncodeP99MsX100   = 0x3011;  // u32：编码耗时 P99（0.01ms）
+const uint16_t kEncodeMaxMsX100   = 0x3012;  // u32：编码耗时最大值（0.01ms）
 } // namespace tag
 
 // 解码后的帧头（payloadLen 由帧解析填充）

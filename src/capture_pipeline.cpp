@@ -1,6 +1,8 @@
 #include "capture_pipeline.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <iostream>
 #include <chrono>
 #include <vector>
@@ -238,11 +240,12 @@ void CapturePipeline::captureLoop() {
 }
 
 // 处理线程：取帧 -> H.264 编码 -> 写文件 / RTSP 推流，同时统计帧率与编码耗时
+// 编码耗时用最近 kEncodeWindowFrames 帧的滚动窗口，每秒计算 avg / P95 / P99 / max
 void CapturePipeline::processLoop() {
+    const size_t kEncodeWindowFrames = 600; // 25fps 下约 24 秒窗口
     uint64_t lastProcessed = 0;
     uint32_t encodedFrameIndex = 0;
-    std::chrono::nanoseconds encodeAccum(0);
-    uint64_t encodeCount = 0;
+    std::deque<double> encodeWindowMs;
     auto lastTime = std::chrono::steady_clock::now();
 
     while (m_running) {
@@ -269,8 +272,13 @@ void CapturePipeline::processLoop() {
             m_droppedFrames.fetch_add(1);
             continue;
         }
-        encodeAccum += encodeEnd - encodeStart;
-        ++encodeCount;
+        // 记录本帧编码耗时（只统计 H264Encoder::encode 本身，不含模拟延迟）
+        const double frameEncodeMs =
+            std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count();
+        encodeWindowMs.push_back(frameEncodeMs);
+        if (encodeWindowMs.size() > kEncodeWindowFrames) {
+            encodeWindowMs.pop_front();
+        }
 
         if (encoded.empty()) {
             // 某些帧（如 B 帧延迟）可能暂未产出数据，跳过
@@ -303,21 +311,44 @@ void CapturePipeline::processLoop() {
             if (fpsX100 > 65535ul) fpsX100 = 65535ul;
             m_fpsX100.store(static_cast<uint16_t>(fpsX100));
 
+            // 基于最近窗口统计编码耗时分布（平均、P95、P99、最大）
             double avgEncodeMs = 0.0;
-            if (encodeCount > 0) {
-                avgEncodeMs =
-                    std::chrono::duration<double, std::milli>(encodeAccum).count() /
-                    static_cast<double>(encodeCount);
+            double p95EncodeMs = 0.0;
+            double p99EncodeMs = 0.0;
+            double maxEncodeMs = 0.0;
+            if (!encodeWindowMs.empty()) {
+                double sum = 0.0;
+                for (size_t i = 0; i < encodeWindowMs.size(); ++i) {
+                    sum += encodeWindowMs[i];
+                }
+                avgEncodeMs = sum / static_cast<double>(encodeWindowMs.size());
+
+                std::vector<double> sorted(encodeWindowMs.begin(), encodeWindowMs.end());
+                std::sort(sorted.begin(), sorted.end());
+                const size_t n = sorted.size();
+                size_t idx95 = (n * 95 + 99) / 100;
+                size_t idx99 = (n * 99 + 99) / 100;
+                if (idx95 > 0) --idx95;
+                if (idx99 > 0) --idx99;
+                if (idx95 >= n) idx95 = n - 1;
+                if (idx99 >= n) idx99 = n - 1;
+                p95EncodeMs = sorted[idx95];
+                p99EncodeMs = sorted[idx99];
+                maxEncodeMs = sorted.back();
             }
             m_encodeAvgMs.store(avgEncodeMs);
-            encodeAccum = std::chrono::nanoseconds(0);
-            encodeCount = 0;
+            m_encodeP95Ms.store(p95EncodeMs);
+            m_encodeP99Ms.store(p99EncodeMs);
+            m_encodeMaxMs.store(maxEncodeMs);
 
             std::cout << "[Pipeline] 采集=" << m_totalFrames.load()
                       << " 已编码=" << nowProcessed
                       << " 帧率=" << currentFps << " fps"
                       << " 丢帧=" << droppedFrames()
                       << " 编码耗时=" << avgEncodeMs << " ms/帧"
+                      << " 编码P95=" << p95EncodeMs << " ms"
+                      << " 编码P99=" << p99EncodeMs << " ms"
+                      << " 编码最大=" << maxEncodeMs << " ms"
                       << " 重连=" << m_reconnectCount.load() << std::endl;
             lastProcessed = nowProcessed;
             lastTime = nowTime;

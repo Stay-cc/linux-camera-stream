@@ -60,8 +60,11 @@ public:
     }
     // 因队列满被丢弃的新帧数（仅 SPSC 队列会出现）
     uint64_t queueDroppedFrames() const { return m_queueDrops.load(); }
-    // 最近一个统计周期内单帧编码平均耗时（毫秒）
+    // 最近统计窗口（默认最近 600 帧）内的单帧编码耗时（毫秒）
     double encodeAvgMs() const { return m_encodeAvgMs.load(); }
+    double encodeP95Ms() const { return m_encodeP95Ms.load(); }
+    double encodeP99Ms() const { return m_encodeP99Ms.load(); }
+    double encodeMaxMs() const { return m_encodeMaxMs.load(); }
     // 设备断连重连统计：成功恢复出帧次数 / 重开尝试次数 / 是否正在重连
     uint64_t reconnectCount() const { return m_reconnectCount.load(); }
     uint64_t reconnectAttempts() const { return m_reconnectAttempts.load(); }
@@ -117,6 +120,9 @@ private:
     std::atomic<double> m_fps{0.0};
     std::atomic<uint16_t> m_fpsX100{0};
     std::atomic<double> m_encodeAvgMs{0.0};
+    std::atomic<double> m_encodeP95Ms{0.0};
+    std::atomic<double> m_encodeP99Ms{0.0};
+    std::atomic<double> m_encodeMaxMs{0.0};
 
     std::string m_dev;
     std::string m_outFile;

@@ -124,7 +124,8 @@ void printEvent(const Frame& frame) {
         case MessageCode::EventStreamStats: {
             uint64_t frames = 0, dropped = 0, reconnect = 0, queueDrops = 0;
             uint16_t fpsX100 = 0;
-            uint32_t encodeMsX100 = 0;
+            uint32_t encodeMsX100 = 0, encodeP95MsX100 = 0, encodeP99MsX100 = 0,
+                     encodeMaxMsX100 = 0;
             const TlvView* v = findTlv(tlvs, tag::kFrameCount);
             if (v) readU64(*v, frames);
             v = findTlv(tlvs, tag::kDropCount);
@@ -137,12 +138,21 @@ void printEvent(const Frame& frame) {
             if (v) readU64(*v, queueDrops);
             v = findTlv(tlvs, tag::kEncodeMsX100);
             if (v) readU32(*v, encodeMsX100);
+            v = findTlv(tlvs, tag::kEncodeP95MsX100);
+            if (v) readU32(*v, encodeP95MsX100);
+            v = findTlv(tlvs, tag::kEncodeP99MsX100);
+            if (v) readU32(*v, encodeP99MsX100);
+            v = findTlv(tlvs, tag::kEncodeMaxMsX100);
+            if (v) readU32(*v, encodeMaxMsX100);
             std::cout << "[EVENT] stats frames=" << frames
                       << " dropped=" << dropped
                       << " actual_fps=" << (fpsX100 / 100.0)
                       << " reconnect=" << reconnect
                       << " queue_drops=" << queueDrops
-                      << " encode_ms=" << (encodeMsX100 / 100.0) << std::endl;
+                      << " encode_ms=" << (encodeMsX100 / 100.0)
+                      << " encode_p95_ms=" << (encodeP95MsX100 / 100.0)
+                      << " encode_p99_ms=" << (encodeP99MsX100 / 100.0)
+                      << " encode_max_ms=" << (encodeMaxMsX100 / 100.0) << std::endl;
             break;
         }
         case MessageCode::EventParamChanged: {
@@ -287,7 +297,8 @@ bool cmdStatus(CameraClient& client) {
     uint8_t state = 255;
     std::string url, codec, streamError;
     uint16_t width = 0, height = 0, fps = 0, fpsX100 = 0;
-    uint32_t bitrate = 0, encodeMsX100 = 0;
+    uint32_t bitrate = 0, encodeMsX100 = 0, encodeP95MsX100 = 0,
+             encodeP99MsX100 = 0, encodeMaxMsX100 = 0;
     uint64_t frames = 0, dropped = 0, reconnect = 0, reconnectAttempts = 0,
              queueDrops = 0;
     const TlvView* v = findTlv(tlvs, tag::kState);
@@ -318,6 +329,12 @@ bool cmdStatus(CameraClient& client) {
     if (v) readU64(*v, queueDrops);
     v = findTlv(tlvs, tag::kEncodeMsX100);
     if (v) readU32(*v, encodeMsX100);
+    v = findTlv(tlvs, tag::kEncodeP95MsX100);
+    if (v) readU32(*v, encodeP95MsX100);
+    v = findTlv(tlvs, tag::kEncodeP99MsX100);
+    if (v) readU32(*v, encodeP99MsX100);
+    v = findTlv(tlvs, tag::kEncodeMaxMsX100);
+    if (v) readU32(*v, encodeMaxMsX100);
     v = findTlv(tlvs, tag::kStreamError);
     if (v) readString(*v, streamError);
 
@@ -330,7 +347,10 @@ bool cmdStatus(CameraClient& client) {
               << " reconnect=" << reconnect
               << " reconnect_attempts=" << reconnectAttempts
               << " queue_drops=" << queueDrops
-              << " encode_ms=" << (encodeMsX100 / 100.0) << std::endl;
+              << " encode_ms=" << (encodeMsX100 / 100.0)
+              << " encode_p95_ms=" << (encodeP95MsX100 / 100.0)
+              << " encode_p99_ms=" << (encodeP99MsX100 / 100.0)
+              << " encode_max_ms=" << (encodeMaxMsX100 / 100.0) << std::endl;
     if (!streamError.empty()) {
         std::cout << "stream_error=" << streamError << std::endl;
     }

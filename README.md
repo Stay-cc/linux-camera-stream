@@ -468,13 +468,19 @@ LCSP_RTSP_SESSION_TIMEOUT=5 LCSP_RTSP_MAX_CLIENTS=1 \
 | 0x300C | RECONNECT_COUNT | 设备断连重连成功恢复次数 |
 | 0x300D | RECONNECT_ATTEMPTS | 重开设备的尝试次数 |
 | 0x300E | QUEUE_DROP_COUNT | SPSC 队列满丢弃的新帧数 |
-| 0x300F | ENCODE_MS_X100 | 单帧编码平均耗时 ×100（0.01ms） |
+| 0x300F | ENCODE_MS_X100 | 单帧编码平均耗时 ×100（0.01ms，最近 600 帧滚动窗口） |
+| 0x3010 | ENCODE_P95_MS_X100 | 单帧编码耗时 P95 ×100 |
+| 0x3011 | ENCODE_P99_MS_X100 | 单帧编码耗时 P99 ×100 |
+| 0x3012 | ENCODE_MAX_MS_X100 | 单帧编码耗时最大值 ×100 |
+
+每秒服务端日志也会输出 `编码耗时=avg ms/帧 编码P95=x ms 编码P99=y ms 编码最大=z ms`（窗口为最近 600 帧）；`scripts/bench_stream.sh` 已同步采集平均值与 P95。
 
 `camera_cli status` 输出示例：
 
 ```text
 state=STREAMING url=rtsp://127.0.0.1:8554/live 640x480 fps=25 bitrate=1000000 codec=H264 \
-frames=1234 dropped=0 actual_fps=25.00 reconnect=0 reconnect_attempts=0 queue_drops=0 encode_ms=1.03
+frames=1234 dropped=0 actual_fps=25.00 reconnect=0 reconnect_attempts=0 queue_drops=0 \
+encode_ms=1.03 encode_p95_ms=1.20 encode_p99_ms=1.35 encode_max_ms=2.10
 ```
 
 **日志轮转验证**：

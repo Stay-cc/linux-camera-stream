@@ -153,6 +153,17 @@ std::string controlErrorText(const char* prefix, int err) {
     return std::string(prefix) + ": " + std::strerror(err);
 }
 
+uint32_t msToX100(double ms) {
+    if (ms <= 0.0) {
+        return 0;
+    }
+    double value = ms * 100.0 + 0.5;
+    if (value > 4294967295.0) {
+        value = 4294967295.0;
+    }
+    return static_cast<uint32_t>(value);
+}
+
 bool validateStreamConfig(uint16_t width, uint16_t height, uint16_t fps,
                           uint32_t bitrate, std::string& error) {
     if (width < 16 || width > 4096 || (width % 2) != 0) {
@@ -222,10 +233,10 @@ bool CameraService::buildStatsEvent(Frame& out) {
     b.addU64(tag::kReconnectCount, m_pipeline->reconnectCount());
     b.addU64(tag::kReconnectAttempts, m_pipeline->reconnectAttempts());
     b.addU64(tag::kQueueDropCount, m_pipeline->queueDroppedFrames());
-    unsigned long encodeMsX100 =
-        static_cast<unsigned long>(m_pipeline->encodeAvgMs() * 100.0 + 0.5);
-    if (encodeMsX100 > 0xFFFFFFFFul) encodeMsX100 = 0xFFFFFFFFul;
-    b.addU32(tag::kEncodeMsX100, static_cast<uint32_t>(encodeMsX100));
+    b.addU32(tag::kEncodeMsX100, msToX100(m_pipeline->encodeAvgMs()));
+    b.addU32(tag::kEncodeP95MsX100, msToX100(m_pipeline->encodeP95Ms()));
+    b.addU32(tag::kEncodeP99MsX100, msToX100(m_pipeline->encodeP99Ms()));
+    b.addU32(tag::kEncodeMaxMsX100, msToX100(m_pipeline->encodeMaxMs()));
     out = makeEvent(MessageCode::EventStreamStats, b);
     return true;
 }
@@ -416,6 +427,9 @@ Frame CameraService::handleRequestLocked(const Frame& request, std::vector<Frame
             uint64_t reconnectAttempts = 0;
             uint64_t queueDrops = 0;
             uint32_t encodeMsX100 = 0;
+            uint32_t encodeP95MsX100 = 0;
+            uint32_t encodeP99MsX100 = 0;
+            uint32_t encodeMaxMsX100 = 0;
             if (m_pipeline) {
                 frames = m_pipeline->totalFrames();
                 dropped = m_pipeline->droppedFrames();
@@ -423,10 +437,10 @@ Frame CameraService::handleRequestLocked(const Frame& request, std::vector<Frame
                 reconnectCount = m_pipeline->reconnectCount();
                 reconnectAttempts = m_pipeline->reconnectAttempts();
                 queueDrops = m_pipeline->queueDroppedFrames();
-                unsigned long encode = static_cast<unsigned long>(
-                    m_pipeline->encodeAvgMs() * 100.0 + 0.5);
-                if (encode > 0xFFFFFFFFul) encode = 0xFFFFFFFFul;
-                encodeMsX100 = static_cast<uint32_t>(encode);
+                encodeMsX100 = msToX100(m_pipeline->encodeAvgMs());
+                encodeP95MsX100 = msToX100(m_pipeline->encodeP95Ms());
+                encodeP99MsX100 = msToX100(m_pipeline->encodeP99Ms());
+                encodeMaxMsX100 = msToX100(m_pipeline->encodeMaxMs());
             }
 
             TlvBuilder b;
@@ -444,6 +458,9 @@ Frame CameraService::handleRequestLocked(const Frame& request, std::vector<Frame
             b.addU64(tag::kReconnectAttempts, reconnectAttempts);
             b.addU64(tag::kQueueDropCount, queueDrops);
             b.addU32(tag::kEncodeMsX100, encodeMsX100);
+            b.addU32(tag::kEncodeP95MsX100, encodeP95MsX100);
+            b.addU32(tag::kEncodeP99MsX100, encodeP99MsX100);
+            b.addU32(tag::kEncodeMaxMsX100, encodeMaxMsX100);
             if (!m_lastError.empty()) {
                 b.addString(tag::kStreamError, m_lastError);
             }

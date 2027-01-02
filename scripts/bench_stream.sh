@@ -142,24 +142,26 @@ run_mode() {
     fi
     wait "$pid" 2>/dev/null || true
 
-    # 服务端日志里的编码耗时（ms/帧）
+    # 服务端日志里的编码耗时（平均值）和 P95
     local enc_file="/tmp/lcsp_bench_${mode}.enc"
+    local p95_file="/tmp/lcsp_bench_${mode}.p95"
     grep -o '编码耗时=[0-9.][0-9.]*' "$log" 2>/dev/null | sed 's/编码耗时=//' > "$enc_file" || true
+    grep -o '编码P95=[0-9.][0-9.]*' "$log" 2>/dev/null | sed 's/编码P95=//' > "$p95_file" || true
 
-    # 汇总：最后一秒的 frames/dropped；fps 均值与范围；CPU 均值/峰值；RSS 峰值；编码耗时均值
-    awk -v mode="$mode" -v enc_file="$enc_file" '
-        function flush_enc(   line, n, v, sum) {
+    # 汇总：最后一秒的 frames/dropped；fps 均值与范围；CPU 均值/峰值；RSS 峰值；编码耗时与 P95
+    awk -v mode="$mode" -v enc_file="$enc_file" -v p95_file="$p95_file" '
+        function flush_file(path, arr,   line, n, v, sum) {
             n = 0; sum = 0
-            while ((getline line < enc_file) > 0) {
+            while ((getline line < path) > 0) {
                 v = line + 0; n++; sum += v
             }
-            close(enc_file)
-            if (n > 0) { enc_avg = sum / n; enc_n = n } else { enc_avg = 0; enc_n = 0 }
+            close(path)
+            if (n > 0) { arr["avg"] = sum / n; arr["n"] = n } else { arr["avg"] = 0; arr["n"] = 0 }
         }
         BEGIN {
             n = 0; fps_sum = 0; cpu_sum = 0; cpu_max = 0; rss_max = 0
             fps_min = 1e9; fps_max = 0; last_frames = 0; last_dropped = 0
-            enc_avg = 0; enc_n = 0
+            enc_avg = 0; enc_n = 0; p95_avg = 0
         }
         {
             frames = $1 + 0; dropped = $2 + 0; fps = $3 + 0
@@ -174,15 +176,25 @@ run_mode() {
             last_frames = frames; last_dropped = dropped
         }
         END {
-            flush_enc()
+            enc_avg = 0; enc_n = 0
+            while ((getline line < enc_file) > 0) { enc_avg += line + 0; enc_n++ }
+            close(enc_file)
+            if (enc_n > 0) enc_avg = enc_avg / enc_n
+
+            p95_avg = 0
+            p95n = 0
+            while ((getline line2 < p95_file) > 0) { p95_avg += line2 + 0; p95n++ }
+            close(p95_file)
+            if (p95n > 0) p95_avg = p95_avg / p95n
+
             fps_avg = (n > 0) ? fps_sum / n : 0
             cpu_avg = (n > 0) ? cpu_sum / n : 0
-            printf "%s %.2f %.2f %.2f %d %d %.1f %.1f %.1f %.2f %d\n", \
+            printf "%s %.2f %.2f %.2f %d %d %.1f %.1f %.1f %.2f %.2f %d\n", \
                 mode, fps_avg, fps_min, fps_max, last_frames, last_dropped, \
-                cpu_avg, cpu_max, rss_max / 1024.0, enc_avg, enc_n
+                cpu_avg, cpu_max, rss_max / 1024.0, enc_avg, p95_avg, enc_n
         }
     ' "$metrics" >> "$SUMMARY_FILE"
-    rm -f "$enc_file"
+    rm -f "$enc_file" "$p95_file"
     return 0
 }
 
@@ -192,13 +204,13 @@ done
 
 echo
 echo "===== 端到端结果（locked vs spsc）====="
-printf "%-8s %-8s %-15s %-8s %-6s %-8s %-8s %-8s %-10s\n" \
-    "队列" "平均fps" "fps范围" "累计帧" "丢帧" "CPU均值%" "CPU峰值%" "RSS(MB)" "编码ms/帧"
+printf "%-8s %-8s %-15s %-8s %-6s %-8s %-8s %-8s %-10s %-10s\n" \
+    "队列" "平均fps" "fps范围" "累计帧" "丢帧" "CPU均值%" "CPU峰值%" "RSS(MB)" "编码ms/帧" "P95(ms)"
 awk '{
-    printf "%-8s %-8.2f %-6.2f~%-6.2f %-8d %-6d %-8.1f %-8.1f %-8.1f %-10.2f\n", \
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+    printf "%-8s %-8.2f %-6.2f~%-6.2f %-8d %-6d %-8.1f %-8.1f %-8.1f %-10.2f %-10.2f\n", \
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
 }' "$SUMMARY_FILE"
 
 echo
-echo "说明：累计帧与丢帧取采样结束时 status 的值；编码耗时取服务端每秒日志的平均（样本数见日志）。"
+echo "说明：累计帧与丢帧取采样结束时 status 的值；编码耗时/P95 取服务端每秒日志的平均（最近 600 帧滚动窗口）。"
 echo "日志：/tmp/lcsp_bench_locked.log  /tmp/lcsp_bench_spsc.log"
